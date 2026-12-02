@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Oracle Cloud 抢机脚本
+=====================
+
+用于解决创建 Always Free 实例时反复出现的 "Out of host capacity"（没货）错误：
+通过 OCI 官方 API 反复尝试创建实例，直到成功为止，成功后立即退出、不再重试。
+
+特性：
+  * 只用官方 oci SDK，不模拟浏览器、不碰控制台；
+  * 基础重试间隔在 RETRY_MIN_MINUTES ~ RETRY_MAX_MINUTES 之间均匀随机；
+  * 每次（每轮失败后）有 EXTRA_REST_PROBABILITY 的概率额外休息
+    EXTRA_REST_MIN_MINUTES ~ EXTRA_REST_MAX_MINUTES；
+  * 多可用域（AD）轮询，提高中签率；
+  * 区分「没货/限流/网络抖动」（继续重试）与「认证失败/配额用满/OCID 写错」（立即停止）；
+  * 网络异常时用同一 opc-retry-token 立即重发一次，避免重复创建实例；
+  * 抢到后等待实例 RUNNING 并抓取公网 IP，写入结果文件。
+
+所有参数均通过环境变量配置，完整清单见 .env.example。
+"""
+
+import json
+import logging
+import os
+import random
+import sys
+import time
+import uuid
+
+import oci
+from oci.core.models import (
+    CreateVnicDetails,
+    LaunchInstanceDetails,
+    LaunchInstanceShapeConfigDetails,
+    LaunchInstanceSourceDetails,
+)
+
+LOG = logging.getLogger("oracle-grabber")
+
+# 尝试结果的分类
+RETRY = "retry"   # 暂时性错误，继续重试
+FATAL = "fatal"   # 配置/凭据/配额错误，立即停止
+
+
+# ---------------------------------------------------------------------------
+# 配置读取（全部来自环境变量）
+# ---------------------------------------------------------------------------
+def _int(name, default):
+    return int(os.environ.get(name, default))
+
+
+def _float(name, default):
+    return float(os.environ.get(name, default))
+
+
+def _bool(name, default=False):
+    v = os.environ.get(name)
+    if v is None:
+        return default
+    return str(v).strip().lower() in ("1", "true", "yes", "on")
+
+
+class Config:
+    def __init__(self):
+        # --- 重试节奏 ---
+        self.retry_min_minutes = _float("RETRY_MIN_MINUTES", 8)
+        self.retry_max_minutes = _float("RETRY_MAX_MINUTES", 13)
+        self.extra_rest_probability = _float("EXTRA_REST_PROBABILITY", 0.10)
+        self.extra_rest_min_minutes = _float("EXTRA_REST_MIN_MINUTES", 15)
+        self.extra_rest_max_minutes = _float("EXTRA_REST_MAX_MINUTES", 45)
+
+        # --- OCI 凭据（私钥走文件挂载，其余走环境变量） ---
+        self.tenancy = os.environ.get("OCI_TENANCY", "").strip()
+        self.user = os.environ.get("OCI_USER", "").strip()
+        self.fingerprint = os.environ.get("OCI_FINGERPRINT", "").strip()
+        self.key_file = os.environ.get("OCI_KEY_FILE", "").strip()
+        self.region = os.environ.get("OCI_REGION", "").strip()
+
+        # --- 实例参数 ---
+        self.compartment_id = os.environ.get("COMPARTMENT_ID", "").strip() or self.tenancy
+        self.subnet_id = os.environ.get("SUBNET_ID", "").strip()
+        self.image_id = os.environ.get("IMAGE_ID", "").strip()
+        self.availability_domains = [
+            s.strip()
+            for s in os.environ.get("AVAILABILITY_DOMAINS", "").split(",")
+            if s.strip()
+        ]
+        single_ad = os.environ.get("AVAILABILITY_DOMAIN", "").strip()
+        if single_ad and single_ad not in self.availability_domains:
+            self.availability_domains.insert(0, single_ad)
+
+        self.shape = os.environ.get("SHAPE", "VM.Standard.A1.Flex").strip()
+        self.ocpus = _float("OCPUS", 2)
+        self.memory_gb = _float("MEMORY_GB", 12)
+        self.display_name = os.environ.get("DISPLAY_NAME", "arm-free-1").strip()
+        self.boot_volume_gb = _int("BOOT_VOLUME_GB", 100)
+        self.assign_public_ip = _bool("ASSIGN_PUBLIC_IP", True)
+        self.ssh_public_key = os.environ.get("SSH_PUBLIC_KEY", "").strip()
+        self.ssh_public_key_file = os.environ.get("SSH_PUBLIC_KEY_FILE", "").strip()
+
+        # --- 运行行为 ---
+        self.dry_run = _bool("DRY_RUN", False)
+        self.result_file = os.environ.get("RESULT_FILE", "/app/data/snatched.json").strip()
+        self.wait_running_timeout = _int("WAIT_RUNNING_TIMEOUT", 600)
+        self.log_level = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
+
+    def validate(self):
+        """启动前校验，缺什么立即退出，避免进了循环才发现配置错。"""
+        missing = []
+        for name, val in [
+            ("OCI_TENANCY", self.tenancy),
+            ("OCI_USER", self.user),
+            ("OCI_FINGERPRINT", self.fingerprint),
+            ("OCI_KEY_FILE", self.key_file),
+            ("OCI_REGION", self.region),
+            ("SUBNET_ID", self.subnet_id),
+            ("IMAGE_ID", self.image_id),
+        ]:
+            if not val:
+                missing.append(name)
+        if not self.ssh_public_key and not self.ssh_public_key_file:
+            missing.append("SSH_PUBLIC_KEY 或 SSH_PUBLIC_KEY_FILE")
+        if missing:
+            raise SystemExit("缺少必填环境变量: " + ", ".join(missing))
+        if not os.path.exists(self.key_file):
+            raise SystemExit("OCI 私钥文件不存在: " + self.key_file)
+        if self.retry_min_minutes > self.retry_max_minutes:
+            raise SystemExit("RETRY_MIN_MINUTES 不能大于 RETRY_MAX_MINUTES")
+        if not 0.0 <= self.extra_rest_probability <= 1.0:
+            raise SystemExit("EXTRA_REST_PROBABILITY 必须在 0.0 ~ 1.0 之间")
+
+    def oci_config(self):
+        cfg = {
+            "user": self.user,
+            "key_file": self.key_file,
+            "fingerprint": self.fingerprint,
+            "tenancy": self.tenancy,
+            "region": self.region,
+        }
+        oci.config.validate_config(cfg)
+        return cfg
+
+    def ssh_key(self):
+        if self.ssh_public_key:
+            return self.ssh_public_key
+        with open(self.ssh_public_key_file, "r", encoding="utf-8") as f:
+            return f.read().strip()
+
+
+# ---------------------------------------------------------------------------
+# OCI 客户端与可用域发现
+# ---------------------------------------------------------------------------
+def build_compute_client(cfg):
+    return oci.core.ComputeClient(cfg.oci_config())
+
+
+def discover_ad_names(cfg):
+    """未指定 AD 时，自动列出当前 region 的所有可用域。"""
+    identity = oci.identity.IdentityClient(cfg.oci_config())
+    ads = identity.list_availability_domains(cfg.compartment_id).data
+    return [ad.name for ad in ads]
+
+
+# ---------------------------------------------------------------------------
+# 创建实例 & 错误分类
+# ---------------------------------------------------------------------------
+def launch(cfg, compute, ad, token):
+    kwargs = {}
+    if "flex" in cfg.shape.lower():
+        kwargs["shape_config"] = LaunchInstanceShapeConfigDetails(
+            ocpus=cfg.ocpus,
+            memory_in_gbs=cfg.memory_gb,
+        )
+    details = LaunchInstanceDetails(
+        compartment_id=cfg.compartment_id,
+        availability_domain=ad,
+        display_name=cfg.display_name,
+        shape=cfg.shape,
+        source_details=LaunchInstanceSourceDetails(
+            source_type="image",
+            image_id=cfg.image_id,
+            boot_volume_size_in_gbs=cfg.boot_volume_gb,
+        ),
+        create_vnic_details=CreateVnicDetails(
+            subnet_id=cfg.subnet_id,
+            assign_public_ip=cfg.assign_public_ip,
+        ),
+        metadata={"ssh_authorized_keys": cfg.ssh_key()},
+        **kwargs,
+    )
+    return compute.launch_instance(details, opc_retry_token=token)
+
+
+def classify_error(e):
+    """返回 (RETRY|FATAL, 说明)。"""
+    if isinstance(e, oci.exceptions.ServiceError):
+        status = getattr(e, "status", None)
+        code = getattr(e, "code", None)
+        msg = (getattr(e, "message", None) or "").lower()
+
+        # 没货：可能是 500 InternalError，也可能单独报 capacity
+        if "capacity" in msg:
+            return RETRY, "Out of host capacity（暂无货，继续等）"
+        if status == 429:
+            return RETRY, "HTTP 429 TooManyRequests（限流，稍后重试）"
+        if status is not None and status >= 500:
+            return RETRY, "服务端错误 {}: {}".format(code, e.message)
+
+        # 其余 4xx 是请求本身有问题，重试一万次也没用
+        if code == "LimitExceeded":
+            return FATAL, (
+                "配额已用满（LimitExceeded）：请降低 OCPUS/MEMORY_GB，"
+                "或删除已有的 A1 实例后再试"
+            )
+        if code == "NotAuthenticated":
+            return FATAL, (
+                "认证失败（NotAuthenticated）：检查 OCI 私钥、指纹、"
+                "用户 OCID、region 是否匹配"
+            )
+        if code == "NotAuthorizedOrNotFound":
+            return FATAL, (
+                "资源不存在或无权访问（NotAuthorizedOrNotFound）："
+                "检查 COMPARTMENT_ID/SUBNET_ID/IMAGE_ID 是否属于同一 region"
+            )
+        return FATAL, "请求错误 {}（HTTP {}）: {}".format(code, status, e.message)
+
+    # 非 ServiceError：连接超时、网络抖动等，重试
+    return RETRY, "异常（{}）: {}".format(type(e).__name__, e)
+
+
+def attempt_launch(cfg, compute, ad):
+    """单次尝试。返回 ("success", response) / ("retry", 说明) / ("fatal", 说明)。"""
+    token = str(uuid.uuid4())
+    try:
+        resp = launch(cfg, compute, ad, token)
+        return "success", resp
+    except oci.exceptions.ServiceError as e:
+        return classify_error(e)
+    except Exception as e:
+        # 网络类异常：用同一个 retry-token 立即重发一次，
+        # 若上次其实已成功，OCI 会返回同一实例而不是再建一台
+        LOG.warning("网络异常（%s），用同一 token 立即重发一次", e)
+        try:
+            resp = launch(cfg, compute, ad, token)
+            return "success", resp
+        except oci.exceptions.ServiceError as e2:
+            return classify_error(e2)
+        except Exception as e2:
+            return RETRY, "重发后仍异常（{}）: {}".format(type(e2).__name__, e2)
+
+
+# ---------------------------------------------------------------------------
+# 等待实例 RUNNING 并抓取公网 IP
+# ---------------------------------------------------------------------------
+def fetch_public_ip(cfg, compute, instance_id):
+    try:
+        vn = oci.core.VirtualNetworkClient(cfg.oci_config())
+        attachments = compute.list_vnic_attachments(
+            cfg.compartment_id, instance_id=instance_id
+        ).data
+        for att in attachments:
+            vnic = vn.get_vnic(att.vnic_id).data
+            if getattr(vnic, "public_ip", None):
+                return vnic.public_ip
+    except Exception as e:  # 拿不到 IP 不算失败，实例已经建好了
+        LOG.warning("获取公网 IP 失败（不影响实例创建）: %s", e)
+    return None
+
+
+def wait_for_running(cfg, compute, instance_id):
+    try:
+        get_resp = compute.get_instance(instance_id)
+        oci.wait_until(
+            compute,
+            get_resp,
+            "lifecycle_state",
+            "RUNNING",
+            max_interval_seconds=15,
+            max_wait_seconds=cfg.wait_running_timeout,
+        )
+        return compute.get_instance(instance_id).data
+    except oci.exceptions.MaximumWaitTimeExceeded:
+        LOG.warning("等待实例 RUNNING 超时，实例已创建，请稍后在控制台查看")
+        return None
+    except Exception as e:
+        LOG.warning("等待实例 RUNNING 出错（实例已创建）: %s", e)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# 重试节奏 & 结果落盘
+# ---------------------------------------------------------------------------
+def compute_sleep_seconds(cfg):
+    base = random.uniform(cfg.retry_min_minutes, cfg.retry_max_minutes) * 60
+    extra = 0.0
+    if random.random() < cfg.extra_rest_probability:
+        extra = random.uniform(
+            cfg.extra_rest_min_minutes, cfg.extra_rest_max_minutes
+        ) * 60
+    return base, extra, base + extra
+
+
+def sleep_with_heartbeat(cfg, total_seconds, base, extra):
+    LOG.info(
+        "休息 %.1f 分钟（基础 %.1f + 额外 %.1f）后重试",
+        total_seconds / 60,
+        base / 60,
+        extra / 60,
+    )
+    remaining = total_seconds
+    elapsed = 0
+    next_heartbeat = 5 * 60
+    while remaining > 0:
+        chunk = min(60.0, remaining)
+        time.sleep(chunk)
+        elapsed += chunk
+        remaining -= chunk
+        if elapsed >= next_heartbeat and remaining > 0:
+            LOG.info(
+                "等待中：已过 %d 分钟，还剩约 %.1f 分钟",
+                int(elapsed // 60),
+                remaining / 60,
+            )
+            next_heartbeat += 5 * 60
+
+
+def write_result(cfg, data):
+    if not cfg.result_file:
+        return
+    try:
+        directory = os.path.dirname(cfg.result_file)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        with open(cfg.result_file, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        LOG.info("结果已写入 %s", cfg.result_file)
+    except OSError as e:
+        LOG.warning("写入结果文件失败: %s", e)
+
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
+def print_banner(cfg):
+    LOG.info("=" * 60)
+    LOG.info("Oracle Cloud 抢机脚本启动")
+    LOG.info("region            : %s", cfg.region)
+    LOG.info("compartment       : %s", cfg.compartment_id)
+    LOG.info("shape             : %s  (%s OCPU / %s GB)", cfg.shape, cfg.ocpus, cfg.memory_gb)
+    LOG.info("image             : %s", cfg.image_id)
+    LOG.info("subnet            : %s", cfg.subnet_id)
+    LOG.info("display_name      : %s", cfg.display_name)
+    LOG.info("基础重试间隔      : %.0f ~ %.0f 分钟", cfg.retry_min_minutes, cfg.retry_max_minutes)
+    LOG.info("额外休息          : %.0f%% 概率额外 %.0f ~ %.0f 分钟",
+             cfg.extra_rest_probability * 100,
+             cfg.extra_rest_min_minutes,
+             cfg.extra_rest_max_minutes)
+    LOG.info("=" * 60)
+
+
+def main():
+    cfg = Config()
+
+    logging.basicConfig(
+        level=getattr(logging, cfg.log_level, logging.INFO),
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        stream=sys.stdout,
+    )
+
+    try:
+        cfg.validate()
+    except SystemExit as e:
+        print("[致命] " + str(e), file=sys.stderr)
+        return 2
+
+    compute = build_compute_client(cfg)
+
+    # 解析可用域
+    ads = cfg.availability_domains
+    if not ads:
+        try:
+            ads = discover_ad_names(cfg)
+        except Exception as e:
+            LOG.error("无法自动发现可用域，请手动设置 AVAILABILITY_DOMAINS: %s", e)
+            return 2
+    if not ads:
+        LOG.error("没有可用的可用域（AD）")
+        return 2
+    LOG.info("可用域: %s", ads)
+
+    print_banner(cfg)
+
+    if cfg.dry_run:
+        LOG.info("DRY_RUN 模式：配置校验通过，未创建实例，退出")
+        return 0
+
+    attempt = 0
+    ad_index = 0
+    try:
+        while True:
+            ad = ads[ad_index % len(ads)]
+            ad_index += 1
+            attempt += 1
+            LOG.info("第 %d 次尝试（可用域 %s）...", attempt, ad)
+
+            kind, payload = attempt_launch(cfg, compute, ad)
+            if kind == "success":
+                resp = payload
+            elif kind == FATAL:
+                LOG.error("致命错误，停止重试：%s", payload)
+                return 2
+            else:
+                LOG.warning("尝试失败：%s", payload)
+                base, extra, total = compute_sleep_seconds(cfg)
+                sleep_with_heartbeat(cfg, total, base, extra)
+                continue
+
+            # ---- 抢机成功 ----
+            instance_id = resp.data.id
+            LOG.info("抢机成功！实例 OCID: %s", instance_id)
+
+            wait_for_running(cfg, compute, instance_id)
+            public_ip = fetch_public_ip(cfg, compute, instance_id)
+
+            data = {
+                "display_name": cfg.display_name,
+                "instance_id": instance_id,
+                "availability_domain": ad,
+                "shape": cfg.shape,
+                "ocpus": cfg.ocpus,
+                "memory_gb": cfg.memory_gb,
+                "public_ip": public_ip,
+                "region": cfg.region,
+                "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            }
+            write_result(cfg, data)
+
+            LOG.info("=" * 60)
+            LOG.info("完成：实例已创建")
+            if public_ip:
+                LOG.info("公网 IP: %s", public_ip)
+            else:
+                LOG.info("公网 IP 暂未拿到，请到控制台或稍后查询")
+            LOG.info("实例 OCID: %s", instance_id)
+            LOG.info("控制台: https://cloud.oracle.com/compute/instances/%s", instance_id)
+            LOG.info("=" * 60)
+            return 0
+
+    except KeyboardInterrupt:
+        LOG.warning("收到中断信号，退出")
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

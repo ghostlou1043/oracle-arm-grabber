@@ -1,0 +1,10 @@
+# 密钥与机密 —— 千万别提交
+.env
+keys/
+data/
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.pyc

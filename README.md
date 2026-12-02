@@ -1,0 +1,137 @@
+# Oracle Cloud 抢机脚本（oracle-grabber）
+
+用于解决创建 Oracle Cloud Always Free ARM 实例时反复出现的 **"Out of host capacity"（没货）** 错误：通过 OCI 官方 API 自动反复尝试创建实例，直到成功为止，成功后立即停止、不再重试。
+
+- 只用官方 `oci` SDK，不模拟浏览器、不碰控制台、不绕过任何限额。
+- 基础重试间隔在 **8 ~ 13 分钟** 之间均匀随机；每次失败后有 **10%** 概率额外休息 **15 ~ 45 分钟**（节奏可全部通过环境变量改）。
+- 多可用域（AD）轮询，提高中签率。
+- 区分错误：没货/限流/网络抖动 → 继续重试；认证失败/配额用满/OCID 写错 → 立即停止并说明原因。
+- 抢到后自动等实例 RUNNING、抓公网 IP、写入结果文件，然后退出。
+- Docker 镜像内置 `curl` / `wget` 等工具，方便测试容器出口 IP。
+
+## 目录结构
+
+```
+├── grabber.py                  # 主脚本
+├── requirements.txt
+├── Dockerfile                  # 含 curl/wget/ca-certificates 等工具
+├── docker-compose.yml          # 部署示例
+├── .env.example                # 全部配置项（带注释）
+├── .github/workflows/build.yml # GitHub Actions：构建并推送到 GHCR（amd64 + arm64）
+├── .dockerignore
+└── .gitignore
+```
+
+## 使用流程
+
+### 第 1 步：准备 OCI 凭据与实例参数
+
+在 OCI 控制台准备以下内容（都填进 `.env`）：
+
+| 项目 | 在哪里找 |
+|---|---|
+| 租户 OCID | 右上角头像 → `Tenancy: xxx` |
+| 用户 OCID | 右上角头像 → `My Profile` |
+| API 密钥指纹 + 私钥文件 | `My Profile` → `API keys` → `Add API key`，下载私钥，记下 fingerprint |
+| region | 你的主区域（home region） |
+| 子网 OCID | `Networking` → `VCN` → `Subnets`（选**公有**子网） |
+| 镜像 OCID | `Compute` → `Images`（选 **aarch64/ARM** 的 Ubuntu / Oracle Linux 等） |
+| SSH 公钥 | 你本机 `~/.ssh/*.pub` 的内容 |
+
+> Always Free 实例只能在你的 **home region** 创建，`OCI_REGION` 务必填对。
+
+### 第 2 步：本地文件准备
+
+```bash
+cp .env.example .env          # 填好 .env
+mkdir -p keys data
+cp /path/to/oci_api_key.pem  keys/api_key.pem
+cp ~/.ssh/id_ed25519.pub     keys/ssh_public_key.pub
+```
+
+### 第 3 步：构建并推送镜像（GitHub）
+
+1. 把这个目录推到一个 GitHub 仓库（默认分支 `main`）：
+
+   ```bash
+   git init && git add . && git commit -m "init"
+   git remote add origin git@github.com:你的用户名/仓库名.git
+   git push -u origin main
+   ```
+
+2. 推送后，`.github/workflows/build.yml` 会自动构建 **amd64 + arm64** 镜像并推送到
+   `ghcr.io/你的用户名/仓库名:latest`（无需任何 Secrets，用内置 `GITHUB_TOKEN`）。
+   在仓库 **Actions** 页面可查看进度。
+
+3. 如果仓库是私有的，拉取前需要先登录 GHCR：
+
+   ```bash
+   echo "$GITHUB_TOKEN" | docker login ghcr.io -u 你的用户名 --password-stdin
+   ```
+
+### 第 4 步：docker compose 部署
+
+把 `docker-compose.yml` 里的 `image` 改成你的镜像地址，然后：
+
+```bash
+# 先做一次只读校验，确认配置没问题、能列出可用域（不会真正开机器）
+DRY_RUN=1 docker compose run --rm oracle-grabber
+
+# 正式开抢
+docker compose up -d
+```
+
+查看日志：
+
+```bash
+docker compose logs -f oracle-grabber
+```
+
+抢到后脚本退出，结果保存在 `./data/snatched.json`（含公网 IP、实例 OCID）。
+
+## 测试容器出口 IP
+
+镜像内置了 `curl` / `wget`：
+
+```bash
+docker exec -it oracle-grabber curl -s ifconfig.me
+docker exec -it oracle-grabber wget -qO- ifconfig.me
+docker exec -it oracle-grabber curl -s https://api.ipify.org
+```
+
+## 配置项速查（详见 `.env.example`）
+
+**重试节奏**
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `RETRY_MIN_MINUTES` | 8 | 基础间隔下限（分钟） |
+| `RETRY_MAX_MINUTES` | 13 | 基础间隔上限（分钟） |
+| `EXTRA_REST_PROBABILITY` | 0.10 | 额外休息概率 |
+| `EXTRA_REST_MIN_MINUTES` | 15 | 额外休息下限（分钟） |
+| `EXTRA_REST_MAX_MINUTES` | 45 | 额外休息上限（分钟） |
+
+**OCI 凭据**：`OCI_TENANCY`、`OCI_USER`、`OCI_FINGERPRINT`、`OCI_KEY_FILE`、`OCI_REGION`
+
+**实例**：`SUBNET_ID`、`IMAGE_ID`、`AVAILABILITY_DOMAINS`、`SHAPE`、`OCPUS`（默认 2）、`MEMORY_GB`（默认 12）、`DISPLAY_NAME`、`BOOT_VOLUME_GB`（默认 100）、`ASSIGN_PUBLIC_IP`、`SSH_PUBLIC_KEY_FILE`/`SSH_PUBLIC_KEY`
+
+**运行**：`DRY_RUN`、`WAIT_RUNNING_TIMEOUT`、`RESULT_FILE`、`LOG_LEVEL`
+
+## 常见问题
+
+- **一直报 `Out of host capacity`**：正常，脚本在正常工作，放货时间没规律（常在半夜）。多配几个 `AVAILABILITY_DOMAINS` 可提高中签率。
+- **`LimitExceeded` 后立即停止**：免费额度用完了（当前 Always Free A1 为 **2 核 / 12 GB** 总配额）。降低 `OCPUS`/`MEMORY_GB`，或删除已有 A1 实例再试。
+- **`NotAuthenticated`**：私钥 / 指纹 / 用户 OCID / region 不匹配。
+- **`NotAuthorizedOrNotFound`**：`COMPARTMENT_ID`/`SUBNET_ID`/`IMAGE_ID` 里有 OCID 和 region 对不上。
+- **别把重试间隔调成几秒**：不会更快抢到，只会被 429 限流，之后反而更难抢。
+
+## 参照项目
+
+- [deeplabua/oci-arm-catcher](https://github.com/deeplabua/oci-arm-catcher)（错误分类与多 AD 轮询）
+- [lucasforster1108-boop/oracle-snatch](https://github.com/lucasforster1108-boop/oracle-snatch)（Python + oci SDK 范式）
+- [FBX-Dev/oracle-cloud-a1-grab](https://github.com/FBX-Dev/oracle-cloud-a1-grab)（三可用域轮询）
+- [Nyamort/oracle-freetier-instance-creation](https://github.com/Nyamort/oracle-freetier-instance-creation)（Docker 部署范式）
+
+## 免责声明
+
+本项目只调用 Oracle 官方 OCI API，用你自己的密钥、在礼貌的间隔上重试，与在控制台手动操作无异。请自行遵守 Oracle 的服务条款与免费额度限制。MIT License。

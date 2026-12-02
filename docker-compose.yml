@@ -1,0 +1,27 @@
+# Oracle Cloud 抢机脚本 - docker compose 部署示例
+#
+# 使用前：
+#   1) cp .env.example .env 并填写 .env
+#   2) 新建 keys/ 目录，放入：api_key.pem（OCI 私钥）、ssh_public_key.pub（SSH 公钥）
+#   3) 把下面 image 换成你 GitHub 仓库对应的 GHCR 镜像地址
+#   4) docker compose up -d
+#
+# 说明：
+#   * restart 用 "no"：抢到后脚本以退出码 0 退出，不会重启再抢一台。
+#     若希望容器因意外崩溃（非 0 退出）时自动重启，可改为 "on-failure"。
+#   * ./keys 只读挂载，./data 可写用于保存抢机结果。
+services:
+  oracle-grabber:
+    image: ghcr.io/ghostlou1043/oracle-arm-grabber:latest
+    container_name: oracle-grabber
+    restart: "no"
+    env_file:
+      - .env
+    volumes:
+      - ./keys:/app/keys:ro
+      - ./data:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
