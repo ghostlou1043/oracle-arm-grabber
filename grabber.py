@@ -32,9 +32,9 @@ import uuid
 import oci
 from oci.core.models import (
     CreateVnicDetails,
+    InstanceSourceViaImageDetails,
     LaunchInstanceDetails,
     LaunchInstanceShapeConfigDetails,
-    LaunchInstanceSourceDetails,
 )
 
 LOG = logging.getLogger("oracle-grabber")
@@ -210,7 +210,7 @@ def launch(cfg, compute, ad, token):
         availability_domain=ad,
         display_name=cfg.display_name,
         shape=cfg.shape,
-        source_details=LaunchInstanceSourceDetails(
+        source_details=InstanceSourceViaImageDetails(
             source_type="image",
             image_id=cfg.image_id,
             boot_volume_size_in_gbs=cfg.boot_volume_gb,
