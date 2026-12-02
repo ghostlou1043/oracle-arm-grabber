@@ -35,7 +35,7 @@
 | API 密钥指纹 + 私钥文件 | `My Profile` → `API keys` → `Add API key`，下载私钥，记下 fingerprint |
 | region | 你的主区域（home region） |
 | 子网 OCID | `Networking` → `VCN` → `Subnets`（选**公有**子网） |
-| 镜像 OCID | `Compute` → `Images`（选 **aarch64/ARM** 的 Ubuntu / Oracle Linux 等） |
+| 镜像 OCID | 可留空自动选（默认 `Canonical Ubuntu 24.04` aarch64）；手动选则在 `Compute` → `Images` |
 | SSH 公钥 | 你本机 `~/.ssh/*.pub` 的内容 |
 
 > Always Free 实例只能在你的 **home region** 创建，`OCI_REGION` 务必填对。
@@ -113,7 +113,7 @@ docker exec -it oracle-grabber curl -s https://api.ipify.org
 
 **OCI 凭据**：`OCI_TENANCY`、`OCI_USER`、`OCI_FINGERPRINT`、`OCI_KEY_FILE`、`OCI_REGION`
 
-**实例**：`SUBNET_ID`、`IMAGE_ID`、`AVAILABILITY_DOMAINS`、`SHAPE`、`OCPUS`（默认 2）、`MEMORY_GB`（默认 12）、`DISPLAY_NAME`、`BOOT_VOLUME_GB`（默认 100）、`ASSIGN_PUBLIC_IP`、`SSH_PUBLIC_KEY_FILE`/`SSH_PUBLIC_KEY`
+**实例**：`SUBNET_ID`、`IMAGE_ID`（可留空自动选）、`IMAGE_OS`、`IMAGE_OS_VERSION`、`AVAILABILITY_DOMAINS`、`SHAPE`、`OCPUS`（默认 2）、`MEMORY_GB`（默认 12）、`DISPLAY_NAME`、`BOOT_VOLUME_GB`（默认 100）、`ASSIGN_PUBLIC_IP`、`SSH_PUBLIC_KEY_FILE`/`SSH_PUBLIC_KEY`
 
 **运行**：`DRY_RUN`、`WAIT_RUNNING_TIMEOUT`、`RESULT_FILE`、`LOG_LEVEL`
 

@@ -13,6 +13,7 @@ Oracle Cloud 抢机脚本
   * 每次（每轮失败后）有 EXTRA_REST_PROBABILITY 的概率额外休息
     EXTRA_REST_MIN_MINUTES ~ EXTRA_REST_MAX_MINUTES；
   * 多可用域（AD）轮询，提高中签率；
+  * IMAGE_ID 留空时自动选择 IMAGE_OS + IMAGE_OS_VERSION 的最新 ARM 镜像；
   * 区分「没货/限流/网络抖动」（继续重试）与「认证失败/配额用满/OCID 写错」（立即停止）；
   * 网络异常时用同一 opc-retry-token 立即重发一次，避免重复创建实例；
   * 抢到后等待实例 RUNNING 并抓取公网 IP，写入结果文件。
@@ -81,6 +82,8 @@ class Config:
         self.compartment_id = os.environ.get("COMPARTMENT_ID", "").strip() or self.tenancy
         self.subnet_id = os.environ.get("SUBNET_ID", "").strip()
         self.image_id = os.environ.get("IMAGE_ID", "").strip()
+        self.image_os = os.environ.get("IMAGE_OS", "Canonical Ubuntu").strip()
+        self.image_os_version = os.environ.get("IMAGE_OS_VERSION", "24.04").strip()
         self.availability_domains = [
             s.strip()
             for s in os.environ.get("AVAILABILITY_DOMAINS", "").split(",")
@@ -115,7 +118,6 @@ class Config:
             ("OCI_KEY_FILE", self.key_file),
             ("OCI_REGION", self.region),
             ("SUBNET_ID", self.subnet_id),
-            ("IMAGE_ID", self.image_id),
         ]:
             if not val:
                 missing.append(name)
@@ -160,6 +162,37 @@ def discover_ad_names(cfg):
     identity = oci.identity.IdentityClient(cfg.oci_config())
     ads = identity.list_availability_domains(cfg.compartment_id).data
     return [ad.name for ad in ads]
+
+
+def discover_image_id(cfg, compute):
+    """IMAGE_ID 留空时，自动选择 IMAGE_OS + IMAGE_OS_VERSION 的最新 ARM 镜像。"""
+    def query(version=None):
+        kwargs = dict(
+            compartment_id=cfg.compartment_id,
+            operating_system=cfg.image_os,
+            shape=cfg.shape,
+            sort_by="TIMECREATED",
+            sort_order="DESC",
+        )
+        if version:
+            kwargs["operating_system_version"] = version
+        return compute.list_images(**kwargs).data
+
+    images = query(cfg.image_os_version)
+    if not images:
+        LOG.info("按精确版本未找到，扩大为按名称匹配 %s ...", cfg.image_os_version)
+        all_images = query()
+        images = [i for i in all_images if cfg.image_os_version in (i.display_name or "")]
+
+    if not images:
+        raise RuntimeError(
+            "自动发现镜像失败：请手动设置 IMAGE_ID（控制台 Compute → Images 中找 "
+            "{} {} 的 aarch64 版本 OCID）".format(cfg.image_os, cfg.image_os_version)
+        )
+
+    chosen = images[0]
+    LOG.info("自动选择镜像: %s", chosen.display_name)
+    return chosen.id
 
 
 # ---------------------------------------------------------------------------
@@ -388,6 +421,14 @@ def main():
         LOG.error("没有可用的可用域（AD）")
         return 2
     LOG.info("可用域: %s", ads)
+
+    # 解析镜像（未设置 IMAGE_ID 时自动选择最新 ARM 镜像）
+    if not cfg.image_id:
+        try:
+            cfg.image_id = discover_image_id(cfg, compute)
+        except Exception as e:
+            LOG.error("自动发现镜像失败：%s", e)
+            return 2
 
     print_banner(cfg)
 
