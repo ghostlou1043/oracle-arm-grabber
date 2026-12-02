@@ -194,7 +194,7 @@ def discover_image_id(cfg, compute):
         )
 
     chosen = images[0]
-    LOG.info("自动选择镜像: %s", chosen.display_name)
+    LOG.info("自动选择镜像（image）: %s", chosen.display_name)
     return chosen.id
 
 
@@ -419,19 +419,20 @@ def get_egress_info(cfg):
 
 def print_banner(cfg, egress):
     LOG.info("=" * 60)
-    LOG.info("Oracle Cloud 抢机脚本启动")
-    LOG.info("region            : %s", cfg.region)
-    LOG.info("compartment       : %s", cfg.compartment_id)
-    LOG.info("shape             : %s  (%s OCPU / %s GB)", cfg.shape, cfg.ocpus, cfg.memory_gb)
-    LOG.info("image             : %s", cfg.image_id)
-    LOG.info("subnet            : %s", cfg.subnet_id)
-    LOG.info("display_name      : %s", cfg.display_name)
-    LOG.info("引导盘大小        : %s GB", cfg.boot_volume_gb)
-    LOG.info("分配公网 IPv4     : %s", "是" if cfg.assign_public_ip else "否")
-    LOG.info("SSH 密钥          : %s", summarize_ssh_key(cfg))
-    LOG.info("容器出口 IP       : %s", egress)
-    LOG.info("基础重试间隔      : %.0f ~ %.0f 分钟", cfg.retry_min_minutes, cfg.retry_max_minutes)
-    LOG.info("额外休息          : %.0f%% 概率额外 %.0f ~ %.0f 分钟",
+    LOG.info("Oracle Cloud 抢机脚本启动（Oracle ARM grabber）")
+    LOG.info("区域（region）: %s", cfg.region)
+    LOG.info("区间（compartment）: %s", cfg.compartment_id)
+    LOG.info("机型（shape）: %s（%s OCPU / %s GB）", cfg.shape, cfg.ocpus, cfg.memory_gb)
+    LOG.info("镜像（image）: %s", cfg.image_id)
+    LOG.info("子网（subnet）: %s", cfg.subnet_id)
+    LOG.info("实例名（display_name）: %s", cfg.display_name)
+    LOG.info("引导盘大小（boot volume）: %s GB", cfg.boot_volume_gb)
+    LOG.info("分配公网 IPv4（public IPv4）: %s", "是" if cfg.assign_public_ip else "否")
+    LOG.info("SSH 密钥（SSH key）: %s", summarize_ssh_key(cfg))
+    LOG.info("容器出口 IP（egress IP）: %s", egress)
+    LOG.info("基础重试间隔（retry interval）: %.0f ~ %.0f 分钟",
+             cfg.retry_min_minutes, cfg.retry_max_minutes)
+    LOG.info("额外休息（extra rest）: %.0f%% 概率额外 %.0f ~ %.0f 分钟",
              cfg.extra_rest_probability * 100,
              cfg.extra_rest_min_minutes,
              cfg.extra_rest_max_minutes)
@@ -466,7 +467,7 @@ def main():
     if not ads:
         LOG.error("没有可用的可用域（AD）")
         return 2
-    LOG.info("可用域: %s", ads)
+    LOG.info("可用域（availability domains）: %s", ads)
 
     # 解析镜像（未设置 IMAGE_ID 时自动选择最新 ARM 镜像）
     if not cfg.image_id:
