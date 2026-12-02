@@ -27,6 +27,7 @@ import os
 import random
 import sys
 import time
+import urllib.request
 import uuid
 
 import oci
@@ -107,6 +108,8 @@ class Config:
         self.result_file = os.environ.get("RESULT_FILE", "/app/data/snatched.json").strip()
         self.wait_running_timeout = _int("WAIT_RUNNING_TIMEOUT", 600)
         self.log_level = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
+        self.egress_ip_url = os.environ.get("EGRESS_IP_URL", "https://ipinfo.io/json").strip()
+        self.egress_ip_timeout = _int("EGRESS_IP_TIMEOUT", 5)
 
     def validate(self):
         """启动前校验，缺什么立即退出，避免进了循环才发现配置错。"""
@@ -380,7 +383,41 @@ def write_result(cfg, data):
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
-def print_banner(cfg):
+def summarize_ssh_key(cfg):
+    """只显示密钥类型与注释，不打印密钥本体。"""
+    key = cfg.ssh_key().strip()
+    if not key:
+        return "未设置（缺 SSH_PUBLIC_KEY / SSH_PUBLIC_KEY_FILE）"
+    parts = key.split()
+    ktype = parts[0] if parts else "?"
+    comment = parts[-1] if len(parts) >= 3 else ""
+    if comment:
+        return "已设置：{} …{}".format(ktype, comment)
+    return "已设置：{}".format(ktype)
+
+
+def get_egress_info(cfg):
+    """尽力查询容器出口 IP 及其地理位置（失败不影响抢机）。"""
+    url = cfg.egress_ip_url
+    if not url:
+        return "未启用（EGRESS_IP_URL 为空）"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "curl/8"})
+        with urllib.request.urlopen(req, timeout=cfg.egress_ip_timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        return "获取失败（{}）".format(type(e).__name__)
+
+    ip = data.get("ip")
+    if not isinstance(ip, str) or not ip:
+        return "获取失败（响应缺少 ip 字段）"
+    loc = ", ".join(
+        [p for p in (data.get("city"), data.get("region"), data.get("country")) if p]
+    )
+    return "{}（{}）".format(ip, loc) if loc else ip
+
+
+def print_banner(cfg, egress):
     LOG.info("=" * 60)
     LOG.info("Oracle Cloud 抢机脚本启动")
     LOG.info("region            : %s", cfg.region)
@@ -389,6 +426,10 @@ def print_banner(cfg):
     LOG.info("image             : %s", cfg.image_id)
     LOG.info("subnet            : %s", cfg.subnet_id)
     LOG.info("display_name      : %s", cfg.display_name)
+    LOG.info("引导盘大小        : %s GB", cfg.boot_volume_gb)
+    LOG.info("分配公网 IPv4     : %s", "是" if cfg.assign_public_ip else "否")
+    LOG.info("SSH 密钥          : %s", summarize_ssh_key(cfg))
+    LOG.info("容器出口 IP       : %s", egress)
     LOG.info("基础重试间隔      : %.0f ~ %.0f 分钟", cfg.retry_min_minutes, cfg.retry_max_minutes)
     LOG.info("额外休息          : %.0f%% 概率额外 %.0f ~ %.0f 分钟",
              cfg.extra_rest_probability * 100,
@@ -435,7 +476,8 @@ def main():
             LOG.error("自动发现镜像失败：%s", e)
             return 2
 
-    print_banner(cfg)
+    egress = get_egress_info(cfg)
+    print_banner(cfg, egress)
 
     if cfg.dry_run:
         LOG.info("DRY_RUN 模式：配置校验通过，未创建实例，退出")
