@@ -234,7 +234,12 @@ def classify_error(e):
 
         # 没货：可能是 500 InternalError，也可能单独报 capacity
         if "capacity" in msg:
-            return RETRY, "Out of host capacity（暂无货，继续等）"
+            return RETRY, (
+                "Out of host capacity（暂无货，继续等）—— OCI 原始返回 "
+                "code={} status={} message={}".format(
+                    code, status, getattr(e, "message", None) or ""
+                )
+            )
         if status == 429:
             return RETRY, "HTTP 429 TooManyRequests（限流，稍后重试）"
         if status is not None and status >= 500:
