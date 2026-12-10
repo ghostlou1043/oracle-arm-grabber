@@ -7,14 +7,15 @@
 #   4) docker compose up -d
 #
 # 说明：
-#   * restart 用 "no"：抢到后脚本以退出码 0 退出，不会重启再抢一台。
-#     若希望容器因意外崩溃（非 0 退出）时自动重启，可改为 "on-failure"。
+#   * restart 用 "on-failure"：抢到后脚本以退出码 0 退出，不会重启再抢一台；
+#     因致命错误退出（非 0）时自动重启，从配置校验重新开始（配合脚本内的
+#     FATAL_MAX_RETRIES 实现长期挂机不中断）。想彻底停住可改回 "no"。
 #   * ./keys 只读挂载，./data 可写用于保存抢机结果。
 services:
   oracle-grabber:
     image: ghcr.io/ghostlou1043/oracle-arm-grabber:latest
     container_name: oracle-grabber
-    restart: "no"
+    restart: on-failure
     env_file:
       - .env
     volumes:

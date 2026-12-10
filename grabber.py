@@ -105,26 +105,34 @@ class Config:
 
         # --- 运行行为 ---
         self.dry_run = _bool("DRY_RUN", False)
+        # LIST_IMAGES=1（或命令行 --list-images）：只列出可选镜像，不创建实例
+        self.list_images = _bool("LIST_IMAGES", False)
         self.result_file = os.environ.get("RESULT_FILE", "/app/data/snatched.json").strip()
         self.wait_running_timeout = _int("WAIT_RUNNING_TIMEOUT", 600)
+        # 连续多少次「致命类」错误才真正放弃（0 = 遇致命错误立即停止）。
+        # 长时间运行时 OCI 偶尔会瞬时误报 401/403/404，默认容忍 5 次以免误杀。
+        self.fatal_max_retries = _int("FATAL_MAX_RETRIES", 5)
         self.log_level = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
         self.egress_ip_url = os.environ.get("EGRESS_IP_URL", "https://ipinfo.io/json").strip()
         self.egress_ip_timeout = _int("EGRESS_IP_TIMEOUT", 5)
 
     def validate(self):
         """启动前校验，缺什么立即退出，避免进了循环才发现配置错。"""
-        missing = []
-        for name, val in [
+        required = [
             ("OCI_TENANCY", self.tenancy),
             ("OCI_USER", self.user),
             ("OCI_FINGERPRINT", self.fingerprint),
             ("OCI_KEY_FILE", self.key_file),
             ("OCI_REGION", self.region),
-            ("SUBNET_ID", self.subnet_id),
-        ]:
+        ]
+        # LIST_IMAGES 模式只查询镜像，不需要子网和 SSH 公钥
+        if not self.list_images:
+            required.append(("SUBNET_ID", self.subnet_id))
+        missing = []
+        for name, val in required:
             if not val:
                 missing.append(name)
-        if not self.ssh_public_key and not self.ssh_public_key_file:
+        if not self.list_images and not self.ssh_public_key and not self.ssh_public_key_file:
             missing.append("SSH_PUBLIC_KEY 或 SSH_PUBLIC_KEY_FILE")
         if missing:
             raise SystemExit("缺少必填环境变量: " + ", ".join(missing))
@@ -134,6 +142,8 @@ class Config:
             raise SystemExit("RETRY_MIN_MINUTES 不能大于 RETRY_MAX_MINUTES")
         if not 0.0 <= self.extra_rest_probability <= 1.0:
             raise SystemExit("EXTRA_REST_PROBABILITY 必须在 0.0 ~ 1.0 之间")
+        if self.fatal_max_retries < 0:
+            raise SystemExit("FATAL_MAX_RETRIES 不能为负数")
 
     def oci_config(self):
         cfg = {
@@ -194,8 +204,57 @@ def discover_image_id(cfg, compute):
         )
 
     chosen = images[0]
-    LOG.info("自动选择镜像（image）: %s", chosen.display_name)
+    LOG.info("自动选择镜像（image）: %s（共 %d 个候选，取最新）",
+             chosen.display_name, len(images))
     return chosen.id
+
+
+def list_available_images(cfg, compute):
+    """LIST_IMAGES 模式：列出当前 region 匹配机型的可选镜像，方便手动挑 IMAGE_ID。"""
+    def query(with_version):
+        kwargs = dict(
+            compartment_id=cfg.compartment_id,
+            shape=cfg.shape,
+            sort_by="TIMECREATED",
+            sort_order="DESC",
+        )
+        if cfg.image_os:
+            kwargs["operating_system"] = cfg.image_os
+            if with_version and cfg.image_os_version:
+                kwargs["operating_system_version"] = cfg.image_os_version
+        return compute.list_images(**kwargs).data
+
+    scope = cfg.shape
+    if cfg.image_os:
+        scope += " + {} {}".format(cfg.image_os, cfg.image_os_version or "(全部版本)")
+
+    images = query(True)
+    if not images and cfg.image_os and cfg.image_os_version:
+        LOG.info("按版本 %s 没找到镜像，改为列出 %s 的全部版本",
+                 cfg.image_os_version, cfg.image_os)
+        images = query(False)
+
+    if not images:
+        LOG.warning("没有找到匹配的镜像（%s）。", scope)
+        LOG.warning("提示：把 IMAGE_OS 留空可列出该机型的全部系统镜像。")
+        return
+
+    LOG.info("共 %d 个可选镜像（过滤条件：%s）：", len(images), scope)
+    for i, img in enumerate(images, 1):
+        size_gb = (getattr(img, "size_in_mbs", 0) or 0) // 1024
+        created = ""
+        if getattr(img, "time_created", None):
+            created = img.time_created.strftime("%Y-%m-%d")
+        marker = ""
+        if i == 1 and not cfg.image_id:
+            marker = "  ← 留空 IMAGE_ID 时自动选这个"
+        LOG.info("[%d] %s%s", i, img.display_name, marker)
+        LOG.info(
+            "    系统: %s %s | 大小: %d GB | 发布: %s",
+            img.operating_system, img.operating_system_version, size_gb, created,
+        )
+        LOG.info("    OCID: %s", img.id)
+    LOG.info("看中哪个就把它的 OCID 填到 .env 的 IMAGE_ID=；留空则自动选第 1 个。")
 
 
 # ---------------------------------------------------------------------------
@@ -436,11 +495,16 @@ def print_banner(cfg, egress):
              cfg.extra_rest_probability * 100,
              cfg.extra_rest_min_minutes,
              cfg.extra_rest_max_minutes)
+    LOG.info("致命错误容忍（fatal retries）: 连续 %d 次（0=立即停止）",
+             cfg.fatal_max_retries)
     LOG.info("=" * 60)
 
 
 def main():
     cfg = Config()
+    # 也支持命令行触发：python grabber.py --list-images
+    if "--list-images" in sys.argv:
+        cfg.list_images = True
 
     logging.basicConfig(
         level=getattr(logging, cfg.log_level, logging.INFO),
@@ -455,6 +519,17 @@ def main():
         return 2
 
     compute = build_compute_client(cfg)
+
+    # LIST_IMAGES 模式：只列出可选镜像，然后退出（不需要可用域/子网/SSH 公钥）
+    if cfg.list_images:
+        if cfg.dry_run:
+            LOG.info("LIST_IMAGES 模式优先：本次只列出镜像，忽略 DRY_RUN")
+        try:
+            list_available_images(cfg, compute)
+        except Exception as e:
+            LOG.error("列出镜像失败：%s", e)
+            return 2
+        return 0
 
     # 解析可用域
     ads = cfg.availability_domains
@@ -486,6 +561,7 @@ def main():
 
     attempt = 0
     ad_index = 0
+    fatal_streak = 0
     try:
         while True:
             ad = ads[ad_index % len(ads)]
@@ -496,10 +572,23 @@ def main():
             kind, payload = attempt_launch(cfg, compute, ad)
             if kind == "success":
                 resp = payload
+                fatal_streak = 0
             elif kind == FATAL:
-                LOG.error("致命错误，停止重试：%s", payload)
+                # 致命类错误大多是配置问题，但 OCI 偶尔也会瞬时误报
+                # 401/403/404，所以先按 FATAL_MAX_RETRIES 容忍，连续超限才停止
+                fatal_streak += 1
+                if cfg.fatal_max_retries and fatal_streak <= cfg.fatal_max_retries:
+                    LOG.warning(
+                        "致命类错误（连续第 %d/%d 次，继续重试）：%s",
+                        fatal_streak, cfg.fatal_max_retries, payload,
+                    )
+                    base, extra, total = compute_sleep_seconds(cfg)
+                    sleep_with_heartbeat(cfg, total, base, extra)
+                    continue
+                LOG.error("致命错误连续 %d 次，停止重试：%s", fatal_streak, payload)
                 return 2
             else:
+                fatal_streak = 0
                 LOG.warning("尝试失败：%s", payload)
                 base, extra, total = compute_sleep_seconds(cfg)
                 sleep_with_heartbeat(cfg, total, base, extra)

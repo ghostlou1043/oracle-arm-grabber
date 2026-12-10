@@ -5,6 +5,7 @@
 - 只用官方 `oci` SDK，不模拟浏览器、不碰控制台、不绕过任何限额。
 - 基础重试间隔在 **8 ~ 13 分钟** 之间均匀随机；每次失败后有 **10%** 概率额外休息 **15 ~ 45 分钟**（节奏可全部通过环境变量改）。
 - 多可用域（AD）轮询，提高中签率。
+- **一键列出可选镜像**（`LIST_IMAGES=1` 或 `--list-images`）：不用去控制台翻，直接从输出里挑 OCID 填进 `IMAGE_ID`。
 - 区分错误：没货/限流/网络抖动 → 继续重试；认证失败/配额用满/OCID 写错 → 立即停止并说明原因。
 - 抢到后自动等实例 RUNNING、抓公网 IP、写入结果文件，然后退出。
 - Docker 镜像内置 `curl` / `wget` 等工具，方便测试容器出口 IP。
@@ -77,6 +78,10 @@ cp ~/.ssh/id_ed25519.pub     keys/ssh_public_key.pub
 # 先做一次只读校验，确认配置没问题、能列出可用域（不会真正开机器）
 DRY_RUN=1 docker compose run --rm oracle-grabber
 
+# 列出当前 region 的可选镜像（不创建实例），挑中后把 OCID 填进 .env 的 IMAGE_ID
+# 过滤条件：SHAPE + IMAGE_OS + IMAGE_OS_VERSION；把 IMAGE_OS 留空可列出全部系统
+LIST_IMAGES=1 docker compose run --rm oracle-grabber
+
 # 正式开抢
 docker compose up -d
 ```
@@ -115,12 +120,13 @@ docker exec -it oracle-grabber curl -s https://api.ipify.org
 
 **实例**：`SUBNET_ID`、`IMAGE_ID`（可留空自动选）、`IMAGE_OS`、`IMAGE_OS_VERSION`、`AVAILABILITY_DOMAINS`、`SHAPE`、`OCPUS`（默认 2）、`MEMORY_GB`（默认 12）、`DISPLAY_NAME`、`BOOT_VOLUME_GB`（默认 100）、`ASSIGN_PUBLIC_IP`、`SSH_PUBLIC_KEY_FILE`/`SSH_PUBLIC_KEY`
 
-**运行**：`DRY_RUN`、`WAIT_RUNNING_TIMEOUT`、`RESULT_FILE`、`LOG_LEVEL`、`EGRESS_IP_URL`、`EGRESS_IP_TIMEOUT`
+**运行**：`DRY_RUN`、`LIST_IMAGES`、`WAIT_RUNNING_TIMEOUT`、`FATAL_MAX_RETRIES`、`RESULT_FILE`、`LOG_LEVEL`、`EGRESS_IP_URL`、`EGRESS_IP_TIMEOUT`
 
 ## 常见问题
 
 - **一直报 `Out of host capacity`**：正常，脚本在正常工作，放货时间没规律（常在半夜）。多配几个 `AVAILABILITY_DOMAINS` 可提高中签率。
-- **`LimitExceeded` 后立即停止**：免费额度用完了（当前 Always Free A1 为 **2 核 / 12 GB** 总配额）。降低 `OCPUS`/`MEMORY_GB`，或删除已有 A1 实例再试。
+- **跑久了突然报致命错误停止**：先看日志确认是哪种错误。OCI 在高峰期偶尔会**瞬时误报** 401/403/404，这种抖动不代表配置有问题。脚本默认容忍连续 `FATAL_MAX_RETRIES`（5）次致命类错误才停止；`docker-compose.yml` 里 `restart: on-failure` 还会在真停止后自动重启容器，两层兜底基本可以做到挂机不中断。若确属配置错误，日志会连续报同样的问题——改好 `.env` 再重启即可。
+- **`LimitExceeded` 重试几次后停止**：免费额度用完了（当前 Always Free A1 为 **2 核 / 12 GB** 总配额，默认会重试 5 次才认命）。降低 `OCPUS`/`MEMORY_GB`，或删除已有 A1 实例再试。
 - **`NotAuthenticated`**：私钥 / 指纹 / 用户 OCID / region 不匹配。
 - **`NotAuthorizedOrNotFound`**：`COMPARTMENT_ID`/`SUBNET_ID`/`IMAGE_ID` 里有 OCID 和 region 对不上。
 - **别把重试间隔调成几秒**：不会更快抢到，只会被 429 限流，之后反而更难抢。
