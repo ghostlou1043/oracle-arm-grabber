@@ -120,11 +120,12 @@ docker exec -it oracle-grabber curl -s https://api.ipify.org
 
 **实例**：`SUBNET_ID`、`IMAGE_ID`（可留空自动选）、`IMAGE_OS`、`IMAGE_OS_VERSION`、`AVAILABILITY_DOMAINS`、`SHAPE`、`OCPUS`（默认 2）、`MEMORY_GB`（默认 12）、`DISPLAY_NAME`、`BOOT_VOLUME_GB`（默认 100）、`ASSIGN_PUBLIC_IP`、`SSH_PUBLIC_KEY_FILE`/`SSH_PUBLIC_KEY`
 
-**运行**：`DRY_RUN`、`LIST_IMAGES`、`WAIT_RUNNING_TIMEOUT`、`FATAL_MAX_RETRIES`、`RESULT_FILE`、`LOG_LEVEL`、`EGRESS_IP_URL`、`EGRESS_IP_TIMEOUT`
+**运行**：`DRY_RUN`、`LIST_IMAGES`、`WAIT_RUNNING_TIMEOUT`、`FATAL_MAX_RETRIES`、`REQUEST_TIMEOUT`、`WATCHDOG_TIMEOUT`、`RESULT_FILE`、`LOG_LEVEL`、`EGRESS_IP_URL`、`EGRESS_IP_TIMEOUT`
 
 ## 常见问题
 
 - **一直报 `Out of host capacity`**：正常，脚本在正常工作，放货时间没规律（常在半夜）。多配几个 `AVAILABILITY_DOMAINS` 可提高中签率。
+- **容器还在 `Up`，但日志停在 `第 N 次尝试...` 不动了**：通常是家用网络/NAT 环境下长时间挂机，底层 TCP 连接半开或 DNS/TLS 阻塞导致单次请求卡死。现在每次尝试都会新建并关闭独立 HTTP 连接、强制 `REQUEST_TIMEOUT`（默认 60 秒）超时，并配有后台 `WATCHDOG_TIMEOUT`（默认 180 秒）看门狗——万一连底层超时都失效，也会主动退出由 `restart: on-failure` 拉起继续抢。
 - **跑久了突然报致命错误停止**：先看日志确认是哪种错误。OCI 在高峰期偶尔会**瞬时误报** 401/403/404，这种抖动不代表配置有问题。脚本默认容忍连续 `FATAL_MAX_RETRIES`（5）次致命类错误才停止；`docker-compose.yml` 里 `restart: on-failure` 还会在真停止后自动重启容器，两层兜底基本可以做到挂机不中断。若确属配置错误，日志会连续报同样的问题——改好 `.env` 再重启即可。
 - **`LimitExceeded` 重试几次后停止**：免费额度用完了（当前 Always Free A1 为 **2 核 / 12 GB** 总配额，默认会重试 5 次才认命）。降低 `OCPUS`/`MEMORY_GB`，或删除已有 A1 实例再试。
 - **`NotAuthenticated`**：私钥 / 指纹 / 用户 OCID / region 不匹配。

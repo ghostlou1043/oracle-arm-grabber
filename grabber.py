@@ -26,6 +26,7 @@ import logging
 import os
 import random
 import sys
+import threading
 import time
 import urllib.request
 import uuid
@@ -115,6 +116,11 @@ class Config:
         self.log_level = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
         self.egress_ip_url = os.environ.get("EGRESS_IP_URL", "https://ipinfo.io/json").strip()
         self.egress_ip_timeout = _int("EGRESS_IP_TIMEOUT", 5)
+        # 单次 OCI API 请求超时（秒），避免 NAT/代理下连接长期僵死
+        self.request_timeout = _int("REQUEST_TIMEOUT", 60)
+        # 后台看门狗超时（秒）：超过该时间主循环无任何进展则主动退出（退出码 1），
+        # 交由 Docker restart: on-failure 自动重启恢复；0 表示禁用看门狗
+        self.watchdog_timeout = _int("WATCHDOG_TIMEOUT", 180)
 
     def validate(self):
         """启动前校验，缺什么立即退出，避免进了循环才发现配置错。"""
@@ -144,6 +150,14 @@ class Config:
             raise SystemExit("EXTRA_REST_PROBABILITY 必须在 0.0 ~ 1.0 之间")
         if self.fatal_max_retries < 0:
             raise SystemExit("FATAL_MAX_RETRIES 不能为负数")
+        if self.request_timeout <= 0:
+            raise SystemExit("REQUEST_TIMEOUT 必须大于 0")
+        if self.watchdog_timeout < 0:
+            raise SystemExit("WATCHDOG_TIMEOUT 不能为负数")
+        if self.watchdog_timeout > 0:
+            min_wd = max(120, self.request_timeout + 60)
+            if self.watchdog_timeout < min_wd:
+                self.watchdog_timeout = min_wd
 
     def oci_config(self):
         cfg = {
@@ -166,15 +180,84 @@ class Config:
 # ---------------------------------------------------------------------------
 # OCI 客户端与可用域发现
 # ---------------------------------------------------------------------------
+def _client_timeout(cfg):
+    return (min(10.0, float(cfg.request_timeout)), float(cfg.request_timeout))
+
+
 def build_compute_client(cfg):
-    return oci.core.ComputeClient(cfg.oci_config())
+    return oci.core.ComputeClient(
+        cfg.oci_config(),
+        timeout=_client_timeout(cfg),
+        retry_strategy=oci.retry.NoneRetryStrategy(),
+    )
+
+
+def close_client(client):
+    """关闭底层 requests.Session，避免复用 NAT 半开连接或泄漏 socket。"""
+    try:
+        session = getattr(getattr(client, "base_client", None), "session", None)
+        if session is not None:
+            session.close()
+    except Exception:
+        pass
+
+
+class Watchdog:
+    """后台看门狗：主流程长时间无进展（如 DNS/TLS/socket 底层卡死）时，
+    主动以退出码 1 退出进程，交由 Docker restart: on-failure 自动重启恢复。"""
+
+    def __init__(self, timeout_seconds):
+        self.timeout = timeout_seconds
+        self._last_beat = time.monotonic()
+        self._stopped = threading.Event()
+        self._lock = threading.Lock()
+        self._thread = None
+
+    def beat(self):
+        with self._lock:
+            self._last_beat = time.monotonic()
+
+    def start(self):
+        if self.timeout <= 0:
+            return
+        self.beat()
+        self._thread = threading.Thread(target=self._run, name="watchdog", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stopped.set()
+
+    def _run(self):
+        while not self._stopped.wait(15.0):
+            with self._lock:
+                idle = time.monotonic() - self._last_beat
+            if idle >= self.timeout:
+                LOG.error(
+                    "看门狗触发：主流程已连续 %.0f 秒无响应（阈值 %d 秒，疑似底层网络连接僵死），"
+                    "主动退出以交由容器自动重启",
+                    idle,
+                    self.timeout,
+                )
+                try:
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+                os._exit(1)
 
 
 def discover_ad_names(cfg):
     """未指定 AD 时，自动列出当前 region 的所有可用域。"""
-    identity = oci.identity.IdentityClient(cfg.oci_config())
-    ads = identity.list_availability_domains(cfg.compartment_id).data
-    return [ad.name for ad in ads]
+    identity = oci.identity.IdentityClient(
+        cfg.oci_config(),
+        timeout=_client_timeout(cfg),
+        retry_strategy=oci.retry.NoneRetryStrategy(),
+    )
+    try:
+        ads = identity.list_availability_domains(cfg.compartment_id).data
+        return [ad.name for ad in ads]
+    finally:
+        close_client(identity)
 
 
 def discover_image_id(cfg, compute):
@@ -329,20 +412,31 @@ def classify_error(e):
     return RETRY, "异常（{}）: {}".format(type(e).__name__, e)
 
 
-def attempt_launch(cfg, compute, ad):
-    """单次尝试。返回 ("success", response) / ("retry", 说明) / ("fatal", 说明)。"""
+def attempt_launch(cfg, ad, watchdog=None):
+    """单次尝试（每次新建干净的 HTTP 连接，避免复用 NAT 半开连接）。
+    返回 ("success", response) / ("retry", 说明) / ("fatal", 说明)。"""
     token = str(uuid.uuid4())
+
+    def _call():
+        if watchdog:
+            watchdog.beat()
+        client = build_compute_client(cfg)
+        try:
+            return launch(cfg, client, ad, token)
+        finally:
+            close_client(client)
+
     try:
-        resp = launch(cfg, compute, ad, token)
+        resp = _call()
         return "success", resp
     except oci.exceptions.ServiceError as e:
         return classify_error(e)
     except Exception as e:
-        # 网络类异常：用同一个 retry-token 立即重发一次，
+        # 网络类异常：换一条新连接、用同一个 retry-token 立即重发一次，
         # 若上次其实已成功，OCI 会返回同一实例而不是再建一台
-        LOG.warning("网络异常（%s），用同一 token 立即重发一次", e)
+        LOG.warning("网络异常（%s），换新连接并用同一 token 立即重发一次", e)
         try:
-            resp = launch(cfg, compute, ad, token)
+            resp = _call()
             return "success", resp
         except oci.exceptions.ServiceError as e2:
             return classify_error(e2)
@@ -354,8 +448,12 @@ def attempt_launch(cfg, compute, ad):
 # 等待实例 RUNNING 并抓取公网 IP
 # ---------------------------------------------------------------------------
 def fetch_public_ip(cfg, compute, instance_id):
+    vn = None
     try:
-        vn = oci.core.VirtualNetworkClient(cfg.oci_config())
+        vn = oci.core.VirtualNetworkClient(
+            cfg.oci_config(),
+            timeout=_client_timeout(cfg),
+        )
         attachments = compute.list_vnic_attachments(
             cfg.compartment_id, instance_id=instance_id
         ).data
@@ -365,6 +463,9 @@ def fetch_public_ip(cfg, compute, instance_id):
                 return vnic.public_ip
     except Exception as e:  # 拿不到 IP 不算失败，实例已经建好了
         LOG.warning("获取公网 IP 失败（不影响实例创建）: %s", e)
+    finally:
+        if vn is not None:
+            close_client(vn)
     return None
 
 
@@ -401,7 +502,7 @@ def compute_sleep_seconds(cfg):
     return base, extra, base + extra
 
 
-def sleep_with_heartbeat(cfg, total_seconds, base, extra):
+def sleep_with_heartbeat(cfg, total_seconds, base, extra, watchdog=None):
     LOG.info(
         "休息 %.1f 分钟（基础 %.1f + 额外 %.1f）后重试",
         total_seconds / 60,
@@ -412,10 +513,14 @@ def sleep_with_heartbeat(cfg, total_seconds, base, extra):
     elapsed = 0
     next_heartbeat = 5 * 60
     while remaining > 0:
+        if watchdog:
+            watchdog.beat()
         chunk = min(60.0, remaining)
         time.sleep(chunk)
         elapsed += chunk
         remaining -= chunk
+        if watchdog:
+            watchdog.beat()
         if elapsed >= next_heartbeat and remaining > 0:
             LOG.info(
                 "等待中：已过 %d 分钟，还剩约 %.1f 分钟",
@@ -497,6 +602,9 @@ def print_banner(cfg, egress):
              cfg.extra_rest_max_minutes)
     LOG.info("致命错误容忍（fatal retries）: 连续 %d 次（0=立即停止）",
              cfg.fatal_max_retries)
+    LOG.info("单次请求超时（request timeout）: %d 秒 | 看门狗（watchdog）: %s",
+             cfg.request_timeout,
+             "{} 秒".format(cfg.watchdog_timeout) if cfg.watchdog_timeout else "已禁用")
     LOG.info("=" * 60)
 
 
@@ -518,22 +626,33 @@ def main():
         print("[致命] " + str(e), file=sys.stderr)
         return 2
 
-    compute = build_compute_client(cfg)
+    watchdog = Watchdog(cfg.watchdog_timeout)
+    watchdog.start()
+    try:
+        return _run(cfg, watchdog)
+    finally:
+        watchdog.stop()
 
+
+def _run(cfg, watchdog):
     # LIST_IMAGES 模式：只列出可选镜像，然后退出（不需要可用域/子网/SSH 公钥）
     if cfg.list_images:
         if cfg.dry_run:
             LOG.info("LIST_IMAGES 模式优先：本次只列出镜像，忽略 DRY_RUN")
+        compute = build_compute_client(cfg)
         try:
             list_available_images(cfg, compute)
         except Exception as e:
             LOG.error("列出镜像失败：%s", e)
             return 2
+        finally:
+            close_client(compute)
         return 0
 
     # 解析可用域
     ads = cfg.availability_domains
     if not ads:
+        watchdog.beat()
         try:
             ads = discover_ad_names(cfg)
         except Exception as e:
@@ -546,12 +665,17 @@ def main():
 
     # 解析镜像（未设置 IMAGE_ID 时自动选择最新 ARM 镜像）
     if not cfg.image_id:
+        watchdog.beat()
+        compute = build_compute_client(cfg)
         try:
             cfg.image_id = discover_image_id(cfg, compute)
         except Exception as e:
             LOG.error("自动发现镜像失败：%s", e)
             return 2
+        finally:
+            close_client(compute)
 
+    watchdog.beat()
     egress = get_egress_info(cfg)
     print_banner(cfg, egress)
 
@@ -564,12 +688,14 @@ def main():
     fatal_streak = 0
     try:
         while True:
+            watchdog.beat()
             ad = ads[ad_index % len(ads)]
             ad_index += 1
             attempt += 1
             LOG.info("第 %d 次尝试（可用域 %s）...", attempt, ad)
 
-            kind, payload = attempt_launch(cfg, compute, ad)
+            kind, payload = attempt_launch(cfg, ad, watchdog=watchdog)
+            watchdog.beat()
             if kind == "success":
                 resp = payload
                 fatal_streak = 0
@@ -583,7 +709,7 @@ def main():
                         fatal_streak, cfg.fatal_max_retries, payload,
                     )
                     base, extra, total = compute_sleep_seconds(cfg)
-                    sleep_with_heartbeat(cfg, total, base, extra)
+                    sleep_with_heartbeat(cfg, total, base, extra, watchdog=watchdog)
                     continue
                 LOG.error("致命错误连续 %d 次，停止重试：%s", fatal_streak, payload)
                 return 2
@@ -591,15 +717,20 @@ def main():
                 fatal_streak = 0
                 LOG.warning("尝试失败：%s", payload)
                 base, extra, total = compute_sleep_seconds(cfg)
-                sleep_with_heartbeat(cfg, total, base, extra)
+                sleep_with_heartbeat(cfg, total, base, extra, watchdog=watchdog)
                 continue
 
-            # ---- 抢机成功 ----
+            # ---- 抢机成功：立刻关闭看门狗，避免收尾等待 RUNNING 期间被误杀 ----
+            watchdog.stop()
             instance_id = resp.data.id
             LOG.info("抢机成功！实例 OCID: %s", instance_id)
 
-            wait_for_running(cfg, compute, instance_id)
-            public_ip = fetch_public_ip(cfg, compute, instance_id)
+            post_client = build_compute_client(cfg)
+            try:
+                wait_for_running(cfg, post_client, instance_id)
+                public_ip = fetch_public_ip(cfg, post_client, instance_id)
+            finally:
+                close_client(post_client)
 
             data = {
                 "display_name": cfg.display_name,
