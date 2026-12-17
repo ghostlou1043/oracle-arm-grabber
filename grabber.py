@@ -84,6 +84,7 @@ class Config:
         self.compartment_id = os.environ.get("COMPARTMENT_ID", "").strip() or self.tenancy
         self.subnet_id = os.environ.get("SUBNET_ID", "").strip()
         self.image_id = os.environ.get("IMAGE_ID", "").strip()
+        self.image_name = ""
         self.image_os = os.environ.get("IMAGE_OS", "Canonical Ubuntu").strip()
         self.image_os_version = os.environ.get("IMAGE_OS_VERSION", "24.04").strip()
         self.availability_domains = [
@@ -188,7 +189,7 @@ class Config:
 # OCI 客户端与可用域发现
 # ---------------------------------------------------------------------------
 def _client_timeout(cfg):
-    return (min(10.0, float(cfg.request_timeout)), float(cfg.request_timeout))
+    return (min(30.0, float(cfg.request_timeout)), float(cfg.request_timeout))
 
 
 def build_compute_client(cfg):
@@ -253,98 +254,309 @@ class Watchdog:
                 os._exit(1)
 
 
-def discover_ad_names(cfg):
+def _is_retryable_readonly_error(e):
+    """只读查询是否值得重试：4xx（除 429）多为配置/权限错误，立即失败；
+    其余网络超时、连接异常、429、5xx 均可短退避重试。"""
+    if isinstance(e, oci.exceptions.ServiceError):
+        status = getattr(e, "status", None)
+        return status == 429 or (status is not None and status >= 500)
+    return True
+
+
+def _retry_readonly(action, fn, watchdog=None, max_attempts=4):
+    """对幂等只读 API（发现 AD / 查询镜像 / 校验镜像）做短退避重试，
+    避免启动时一次瞬时建连超时就导致整个容器退出重启。"""
+    delays = (3, 6, 12, 24)
+    for attempt in range(1, max_attempts + 1):
+        if watchdog:
+            watchdog.beat()
+        try:
+            res = fn()
+            if watchdog:
+                watchdog.beat()
+            return res
+        except Exception as e:
+            if not _is_retryable_readonly_error(e) or attempt >= max_attempts:
+                raise
+            delay = delays[min(attempt - 1, len(delays) - 1)]
+            LOG.warning(
+                "%s临时失败（第 %d/%d 次，%d 秒后换新连接重试）: %s",
+                action, attempt, max_attempts, delay, e,
+            )
+            remaining = float(delay)
+            while remaining > 0:
+                if watchdog:
+                    watchdog.beat()
+                chunk = min(5.0, remaining)
+                time.sleep(chunk)
+                remaining -= chunk
+            if watchdog:
+                watchdog.beat()
+
+
+def discover_ad_names(cfg, watchdog=None):
     """未指定 AD 时，自动列出当前 region 的所有可用域。"""
-    identity = oci.identity.IdentityClient(
-        cfg.oci_config(),
-        timeout=_client_timeout(cfg),
-        retry_strategy=oci.retry.NoneRetryStrategy(),
+    def _fetch():
+        identity = oci.identity.IdentityClient(
+            cfg.oci_config(),
+            timeout=_client_timeout(cfg),
+            retry_strategy=oci.retry.NoneRetryStrategy(),
+        )
+        try:
+            ads = identity.list_availability_domains(cfg.compartment_id).data
+            return [ad.name for ad in ads]
+        finally:
+            close_client(identity)
+
+    return _retry_readonly("发现可用域", _fetch, watchdog=watchdog)
+
+
+def _list_images_all(cfg, watchdog=None, **kwargs):
+    """分页拉取全部匹配镜像（每页独立重试 + 换新连接 + 喂看门狗），只保留 AVAILABLE 状态。"""
+    results = []
+    page = None
+    while True:
+        call_kwargs = dict(kwargs)
+        call_kwargs.setdefault("limit", 100)
+        if page is not None:
+            call_kwargs["page"] = page
+
+        def _fetch_page():
+            client = build_compute_client(cfg)
+            try:
+                return client.list_images(**call_kwargs)
+            finally:
+                close_client(client)
+
+        resp = _retry_readonly("查询镜像列表", _fetch_page, watchdog=watchdog)
+        for img in (resp.data or []):
+            state = getattr(img, "lifecycle_state", None)
+            if state is None or state == "AVAILABLE":
+                results.append(img)
+
+        next_page = getattr(resp, "next_page", None)
+        has_next = getattr(resp, "has_next_page", bool(next_page))
+        if not has_next or not next_page:
+            break
+        page = next_page
+    return results
+
+
+def _is_minimal_image(img):
+    name = (getattr(img, "display_name", None) or "").lower()
+    ver = (getattr(img, "operating_system_version", None) or "").lower()
+    return "minimal" in name or "minimal" in ver
+
+
+def _match_version(images, version_text):
+    """按词元匹配镜像版本（兼容空格与连字符，如 '24.04 Minimal' 匹配 '...24.04-Minimal...'）。"""
+    tokens = version_text.lower().split()
+    if not tokens:
+        return images
+    # 优先仅匹配 operating_system_version，避免短版本号（如 "9"）误命中发布日期
+    by_ver = [
+        img for img in images
+        if all(t in (getattr(img, "operating_system_version", None) or "").lower() for t in tokens)
+    ]
+    if by_ver:
+        return by_ver
+    return [
+        img for img in images
+        if all(
+            t in (
+                (getattr(img, "display_name", None) or "")
+                + " "
+                + (getattr(img, "operating_system_version", None) or "")
+            ).lower()
+            for t in tokens
+        )
+    ]
+
+
+def _select_preferred_image(images, cfg):
+    """从按 TIMECREATED DESC 排序的候选镜像中挑出最佳镜像：
+    除非 IMAGE_OS_VERSION 显式包含 Minimal，否则优先选标准版（非 Minimal）。"""
+    if not images:
+        return None
+    want_minimal = "minimal" in (cfg.image_os_version or "").lower()
+    if want_minimal:
+        for img in images:
+            if _is_minimal_image(img):
+                return img
+        return images[0]
+    for img in images:
+        if not _is_minimal_image(img):
+            return img
+    return images[0]
+
+
+def _resolve_image_candidates(cfg, watchdog=None):
+    """统一解析当前配置匹配的可用镜像列表（供自动发现与 LIST_IMAGES 共用）。"""
+    base_kwargs = dict(
+        compartment_id=cfg.compartment_id,
+        shape=cfg.shape,
+        sort_by="TIMECREATED",
+        sort_order="DESC",
     )
-    try:
-        ads = identity.list_availability_domains(cfg.compartment_id).data
-        return [ad.name for ad in ads]
-    finally:
-        close_client(identity)
+
+    if cfg.image_os:
+        os_kwargs = dict(base_kwargs, operating_system=cfg.image_os)
+        if cfg.image_os_version:
+            images = _list_images_all(
+                cfg,
+                watchdog=watchdog,
+                operating_system_version=cfg.image_os_version,
+                **os_kwargs,
+            )
+            if images:
+                return images
+            LOG.info(
+                "按精确版本 '%s' 未找到镜像，扩大为在 %s 中按名称/版本匹配 ...",
+                cfg.image_os_version, cfg.image_os,
+            )
+            all_os_images = _list_images_all(cfg, watchdog=watchdog, **os_kwargs)
+            return _match_version(all_os_images, cfg.image_os_version)
+        return _list_images_all(cfg, watchdog=watchdog, **os_kwargs)
+
+    all_images = _list_images_all(cfg, watchdog=watchdog, **base_kwargs)
+    if cfg.image_os_version:
+        return _match_version(all_images, cfg.image_os_version)
+    return all_images
 
 
-def discover_image_id(cfg, compute):
-    """IMAGE_ID 留空时，自动选择 IMAGE_OS + IMAGE_OS_VERSION 的最新 ARM 镜像。"""
-    def query(version=None):
-        kwargs = dict(
+def validate_image_id(cfg, watchdog=None):
+    """手动指定 IMAGE_ID 时，启动阶段校验其存在性与状态，并返回镜像显示名称。"""
+    def _fetch():
+        client = build_compute_client(cfg)
+        try:
+            return client.get_image(cfg.image_id).data
+        finally:
+            close_client(client)
+
+    img = _retry_readonly("校验镜像 IMAGE_ID", _fetch, watchdog=watchdog)
+    state = getattr(img, "lifecycle_state", None)
+    if state and state != "AVAILABLE":
+        raise RuntimeError(
+            "指定的镜像不可用（lifecycle_state={}）: {} ({})".format(
+                state, getattr(img, "display_name", ""), cfg.image_id
+            )
+        )
+    name = getattr(img, "display_name", None) or ""
+    if ".a1." in cfg.shape.lower() or "arm" in cfg.shape.lower():
+        if name and "aarch64" not in name.lower() and "arm" not in name.lower():
+            LOG.warning(
+                "镜像名称 '%s' 未包含 aarch64/arm，请确认它兼容当前机型 %s",
+                name, cfg.shape,
+            )
+    LOG.info(
+        "镜像校验通过（image）: %s（%s %s）",
+        name or cfg.image_id,
+        getattr(img, "operating_system", "") or "",
+        getattr(img, "operating_system_version", "") or "",
+    )
+    return name
+
+
+def discover_image_id(cfg, watchdog=None):
+    """IMAGE_ID 留空时，自动选择 IMAGE_OS + IMAGE_OS_VERSION 的最新可用镜像。
+    返回 (image_id, display_name)。"""
+    if not cfg.image_os:
+        raise RuntimeError(
+            "IMAGE_ID 与 IMAGE_OS 不能同时留空：请填写 IMAGE_ID，"
+            "或设置 IMAGE_OS（例如 Canonical Ubuntu）后再启动"
+        )
+
+    images = _resolve_image_candidates(cfg, watchdog=watchdog)
+    if not images:
+        raise RuntimeError(
+            "未找到匹配的可用镜像（shape={} / OS={} / version={}）："
+            "请先运行 LIST_IMAGES=1 查看当前区域可选镜像，或手动设置 IMAGE_ID".format(
+                cfg.shape, cfg.image_os, cfg.image_os_version or "(全部)"
+            )
+        )
+
+    chosen = _select_preferred_image(images, cfg)
+    LOG.info(
+        "自动选择镜像（image）: %s（共 %d 个候选，优先%s最新）",
+        chosen.display_name,
+        len(images),
+        " Minimal " if "minimal" in (cfg.image_os_version or "").lower() else "标准版",
+    )
+    return chosen.id, chosen.display_name
+
+
+def list_available_images(cfg, watchdog=None):
+    """LIST_IMAGES 模式：列出当前 region 匹配机型的可选镜像，方便手动挑 IMAGE_ID。"""
+    scope = cfg.shape
+    if cfg.image_os:
+        scope += " + {} {}".format(cfg.image_os, cfg.image_os_version or "(全部版本)")
+    elif cfg.image_os_version:
+        scope += " + 全部系统（过滤 {}）".format(cfg.image_os_version)
+    else:
+        scope += " + 全部系统"
+
+    images = _resolve_image_candidates(cfg, watchdog=watchdog)
+    fallback_all_versions = False
+    if not images and cfg.image_os and cfg.image_os_version:
+        LOG.info(
+            "按版本 '%s' 未匹配到镜像，改为列出 %s 的全部版本供手动挑选",
+            cfg.image_os_version, cfg.image_os,
+        )
+        images = _list_images_all(
+            cfg,
+            watchdog=watchdog,
             compartment_id=cfg.compartment_id,
             operating_system=cfg.image_os,
             shape=cfg.shape,
             sort_by="TIMECREATED",
             sort_order="DESC",
         )
-        if version:
-            kwargs["operating_system_version"] = version
-        return compute.list_images(**kwargs).data
-
-    images = query(cfg.image_os_version)
-    if not images:
-        LOG.info("按精确版本未找到，扩大为按名称匹配 %s ...", cfg.image_os_version)
-        all_images = query()
-        images = [i for i in all_images if cfg.image_os_version in (i.display_name or "")]
+        fallback_all_versions = True
 
     if not images:
-        raise RuntimeError(
-            "自动发现镜像失败：请手动设置 IMAGE_ID（控制台 Compute → Images 中找 "
-            "{} {} 的 aarch64 版本 OCID）".format(cfg.image_os, cfg.image_os_version)
-        )
-
-    chosen = images[0]
-    LOG.info("自动选择镜像（image）: %s（共 %d 个候选，取最新）",
-             chosen.display_name, len(images))
-    return chosen.id
-
-
-def list_available_images(cfg, compute):
-    """LIST_IMAGES 模式：列出当前 region 匹配机型的可选镜像，方便手动挑 IMAGE_ID。"""
-    def query(with_version):
-        kwargs = dict(
-            compartment_id=cfg.compartment_id,
-            shape=cfg.shape,
-            sort_by="TIMECREATED",
-            sort_order="DESC",
-        )
-        if cfg.image_os:
-            kwargs["operating_system"] = cfg.image_os
-            if with_version and cfg.image_os_version:
-                kwargs["operating_system_version"] = cfg.image_os_version
-        return compute.list_images(**kwargs).data
-
-    scope = cfg.shape
-    if cfg.image_os:
-        scope += " + {} {}".format(cfg.image_os, cfg.image_os_version or "(全部版本)")
-
-    images = query(True)
-    if not images and cfg.image_os and cfg.image_os_version:
-        LOG.info("按版本 %s 没找到镜像，改为列出 %s 的全部版本",
-                 cfg.image_os_version, cfg.image_os)
-        images = query(False)
-
-    if not images:
-        LOG.warning("没有找到匹配的镜像（%s）。", scope)
-        LOG.warning("提示：把 IMAGE_OS 留空可列出该机型的全部系统镜像。")
+        LOG.warning("没有找到匹配的可用镜像（%s）。", scope)
+        LOG.warning("提示：把 IMAGE_OS 和 IMAGE_OS_VERSION 留空可列出该机型的全部系统镜像。")
         return
+
+    auto_pick_id = None
+    if cfg.image_os and not fallback_all_versions:
+        auto_pick = _select_preferred_image(images, cfg)
+        if auto_pick is not None:
+            auto_pick_id = auto_pick.id
 
     LOG.info("共 %d 个可选镜像（过滤条件：%s）：", len(images), scope)
     for i, img in enumerate(images, 1):
-        size_gb = (getattr(img, "size_in_mbs", 0) or 0) // 1024
+        size_mb = getattr(img, "size_in_mbs", 0) or 0
+        size_str = "{:.1f} GB".format(size_mb / 1024.0) if size_mb else "未知"
         created = ""
         if getattr(img, "time_created", None):
             created = img.time_created.strftime("%Y-%m-%d")
-        marker = ""
-        if i == 1 and not cfg.image_id:
-            marker = "  ← 留空 IMAGE_ID 时自动选这个"
-        LOG.info("[%d] %s%s", i, img.display_name, marker)
+        markers = []
+        if cfg.image_id and img.id == cfg.image_id:
+            markers.append("当前 IMAGE_ID")
+        if auto_pick_id and img.id == auto_pick_id and not cfg.image_id:
+            markers.append("留空 IMAGE_ID 时自动选这个")
+        marker_str = ("  ← " + " / ".join(markers)) if markers else ""
+        LOG.info("[%d] %s%s", i, img.display_name, marker_str)
         LOG.info(
-            "    系统: %s %s | 大小: %d GB | 发布: %s",
-            img.operating_system, img.operating_system_version, size_gb, created,
+            "    系统: %s %s | 大小: %s | 发布: %s",
+            img.operating_system, img.operating_system_version, size_str, created,
         )
         LOG.info("    OCID: %s", img.id)
-    LOG.info("看中哪个就把它的 OCID 填到 .env 的 IMAGE_ID=；留空则自动选第 1 个。")
+
+    if fallback_all_versions:
+        LOG.info(
+            "注意：当前 IMAGE_OS_VERSION='%s' 未直接命中，留空 IMAGE_ID 将无法自动选择；"
+            "请从上面挑一个 OCID 填到 .env 的 IMAGE_ID=，或修正 IMAGE_OS_VERSION。",
+            cfg.image_os_version,
+        )
+    elif not cfg.image_os:
+        LOG.info(
+            "看中哪个就把它的 OCID 填到 .env 的 IMAGE_ID=；"
+            "若想自动选镜像，请同时保留 IMAGE_OS 配置。"
+        )
+    else:
+        LOG.info("看中哪个就把它的 OCID 填到 .env 的 IMAGE_ID=；留空则自动选带标记的那一个。")
 
 
 # ---------------------------------------------------------------------------
@@ -595,7 +807,10 @@ def print_banner(cfg, egress):
     LOG.info("区域（region）: %s", cfg.region)
     LOG.info("区间（compartment）: %s", cfg.compartment_id)
     LOG.info("机型（shape）: %s（%s OCPU / %s GB）", cfg.shape, cfg.ocpus, cfg.memory_gb)
-    LOG.info("镜像（image）: %s", cfg.image_id)
+    if cfg.image_name:
+        LOG.info("镜像（image）: %s（%s）", cfg.image_name, cfg.image_id)
+    else:
+        LOG.info("镜像（image）: %s", cfg.image_id)
     LOG.info("子网（subnet）: %s", cfg.subnet_id)
     LOG.info("实例名（display_name）: %s", cfg.display_name)
     LOG.info(
@@ -651,14 +866,11 @@ def _run(cfg, watchdog):
     if cfg.list_images:
         if cfg.dry_run:
             LOG.info("LIST_IMAGES 模式优先：本次只列出镜像，忽略 DRY_RUN")
-        compute = build_compute_client(cfg)
         try:
-            list_available_images(cfg, compute)
+            list_available_images(cfg, watchdog=watchdog)
         except Exception as e:
             LOG.error("列出镜像失败：%s", e)
             return 2
-        finally:
-            close_client(compute)
         return 0
 
     # 解析可用域
@@ -666,7 +878,7 @@ def _run(cfg, watchdog):
     if not ads:
         watchdog.beat()
         try:
-            ads = discover_ad_names(cfg)
+            ads = discover_ad_names(cfg, watchdog=watchdog)
         except Exception as e:
             LOG.error("无法自动发现可用域，请手动设置 AVAILABILITY_DOMAINS: %s", e)
             return 2
@@ -675,17 +887,21 @@ def _run(cfg, watchdog):
         return 2
     LOG.info("可用域（availability domains）: %s", ads)
 
-    # 解析镜像（未设置 IMAGE_ID 时自动选择最新 ARM 镜像）
+    # 解析或校验镜像（未设置 IMAGE_ID 时自动选择最新镜像；已设置则预校验有效性）
     if not cfg.image_id:
         watchdog.beat()
-        compute = build_compute_client(cfg)
         try:
-            cfg.image_id = discover_image_id(cfg, compute)
+            cfg.image_id, cfg.image_name = discover_image_id(cfg, watchdog=watchdog)
         except Exception as e:
             LOG.error("自动发现镜像失败：%s", e)
             return 2
-        finally:
-            close_client(compute)
+    else:
+        watchdog.beat()
+        try:
+            cfg.image_name = validate_image_id(cfg, watchdog=watchdog)
+        except Exception as e:
+            LOG.error("镜像 IMAGE_ID 校验失败：%s", e)
+            return 2
 
     watchdog.beat()
     egress = get_egress_info(cfg)
@@ -751,6 +967,8 @@ def _run(cfg, watchdog):
                 "shape": cfg.shape,
                 "ocpus": cfg.ocpus,
                 "memory_gb": cfg.memory_gb,
+                "image_id": cfg.image_id,
+                "image_name": cfg.image_name,
                 "boot_volume_gb": cfg.boot_volume_gb,
                 "boot_volume_vpus_per_gb": cfg.boot_volume_vpus_per_gb,
                 "public_ip": public_ip,
