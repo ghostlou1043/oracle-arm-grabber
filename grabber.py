@@ -100,6 +100,7 @@ class Config:
         self.memory_gb = _float("MEMORY_GB", 12)
         self.display_name = os.environ.get("DISPLAY_NAME", "arm-free-1").strip()
         self.boot_volume_gb = _int("BOOT_VOLUME_GB", 100)
+        self.boot_volume_vpus_per_gb = _int("BOOT_VOLUME_VPUS_PER_GB", 120)
         self.assign_public_ip = _bool("ASSIGN_PUBLIC_IP", True)
         self.ssh_public_key = os.environ.get("SSH_PUBLIC_KEY", "").strip()
         self.ssh_public_key_file = os.environ.get("SSH_PUBLIC_KEY_FILE", "").strip()
@@ -144,6 +145,12 @@ class Config:
             raise SystemExit("缺少必填环境变量: " + ", ".join(missing))
         if not os.path.exists(self.key_file):
             raise SystemExit("OCI 私钥文件不存在: " + self.key_file)
+        if not (10 <= self.boot_volume_vpus_per_gb <= 120 and self.boot_volume_vpus_per_gb % 10 == 0):
+            raise SystemExit(
+                "BOOT_VOLUME_VPUS_PER_GB 必须为 10、20 或 30~120 之间 10 的倍数（当前: {}）".format(
+                    self.boot_volume_vpus_per_gb
+                )
+            )
         if self.retry_min_minutes > self.retry_max_minutes:
             raise SystemExit("RETRY_MIN_MINUTES 不能大于 RETRY_MAX_MINUTES")
         if not 0.0 <= self.extra_rest_probability <= 1.0:
@@ -359,6 +366,7 @@ def launch(cfg, compute, ad, token):
             source_type="image",
             image_id=cfg.image_id,
             boot_volume_size_in_gbs=cfg.boot_volume_gb,
+            boot_volume_vpus_per_gb=cfg.boot_volume_vpus_per_gb,
         ),
         create_vnic_details=CreateVnicDetails(
             subnet_id=cfg.subnet_id,
@@ -590,7 +598,11 @@ def print_banner(cfg, egress):
     LOG.info("镜像（image）: %s", cfg.image_id)
     LOG.info("子网（subnet）: %s", cfg.subnet_id)
     LOG.info("实例名（display_name）: %s", cfg.display_name)
-    LOG.info("引导盘大小（boot volume）: %s GB", cfg.boot_volume_gb)
+    LOG.info(
+        "引导盘（boot volume）: %s GB / %s VPU/GB",
+        cfg.boot_volume_gb,
+        cfg.boot_volume_vpus_per_gb,
+    )
     LOG.info("分配公网 IPv4（public IPv4）: %s", "是" if cfg.assign_public_ip else "否")
     LOG.info("SSH 密钥（SSH key）: %s", summarize_ssh_key(cfg))
     LOG.info("容器出口 IP（egress IP）: %s", egress)
@@ -739,6 +751,8 @@ def _run(cfg, watchdog):
                 "shape": cfg.shape,
                 "ocpus": cfg.ocpus,
                 "memory_gb": cfg.memory_gb,
+                "boot_volume_gb": cfg.boot_volume_gb,
+                "boot_volume_vpus_per_gb": cfg.boot_volume_vpus_per_gb,
                 "public_ip": public_ip,
                 "region": cfg.region,
                 "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
