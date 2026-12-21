@@ -6,6 +6,7 @@
 - 基础重试间隔在 **8 ~ 13 分钟** 之间均匀随机；每次失败后有 **10%** 概率额外休息 **15 ~ 45 分钟**（节奏可全部通过环境变量改）。
 - 多可用域（AD）轮询，提高中签率。
 - **多档规格轮换**（`SPEC_ROTATION`）：每次尝试依次切换「OCPU / 内存 / 引导盘」组合（如 1C6G/50G → 2C12G/50G → 4C24G/100G），某一档没货也不耽误试下一档。
+- **已有实例抢升配**（`MODE=resize`）：支持给已抢到的小规格 ARM（如 `1C1G`）循环抢升配到目标规格（如 `3C22G`），可选直达模式或 `RESIZE_STEPS` 阶梯爬坡（每轮从大到小轮换），内置防降配与状态机保护。
 - **一键列出可选镜像**（`LIST_IMAGES=1` 或 `--list-images`）：不用去控制台翻，直接从输出里挑 OCID 填进 `IMAGE_ID`。
 - 区分错误：没货/限流/网络抖动 → 继续重试；认证失败/配额用满/OCID 写错 → 立即停止并说明原因。
 - 抢到后自动等实例 RUNNING、抓公网 IP、写入结果文件，然后退出。
@@ -14,7 +15,9 @@
 ## 目录结构
 
 ```
-├── grabber.py                  # 主脚本
+├── grabber.py                  # 统一入口、配置校验、抢新机（MODE=launch）与镜像发现
+├── resizer.py                  # 抢升配模式（MODE=resize）：直达 & 阶梯爬坡
+├── oci_common.py               # 公共层：短连接客户端、看门狗、错误分类、退避与落盘
 ├── requirements.txt
 ├── Dockerfile                  # 含 curl/wget/ca-certificates 等工具
 ├── docker-compose.yml          # 部署示例
@@ -108,6 +111,35 @@ SPEC_ROTATION=1:6:50,2:12:50,4:24:100
 - 成功时 `snatched.json` 记录的 `ocpus` / `memory_gb` / `boot_volume_gb` 是实际中签的那一档。
 - 注意：`4C24G` 需要账号 A1 配额足够（见常见问题里的 `LimitExceeded`）；引导盘总和也受 200 GB 免费块存储额度约束。
 
+### 已有实例抢升配（`MODE=resize`）
+
+如果已经抢到一台小规格 ARM（例如 `1C1G`），想在线等待容量升配到目标规格（例如 `3C22G`），只需在 `.env` 里切到 `MODE=resize` 并填入目标实例 OCID（**不需要** `SUBNET_ID` / `IMAGE_ID` / SSH 公钥）：
+
+**直达模式**（只盯 `3C22G`，成功仅重启 1 次）：
+
+```env
+MODE=resize
+INSTANCE_ID=ocid1.instance.oc1.ap-osaka-1.xxxx
+OCPUS=3
+MEMORY_GB=22
+RESIZE_STEPS=
+```
+
+**阶梯爬坡模式**（`RESIZE_STEPS` 格式 `OCPU:内存GB`，每轮按资源**从大到小**轮换高于当前配置的档位）：
+
+```env
+MODE=resize
+INSTANCE_ID=ocid1.instance.oc1.ap-osaka-1.xxxx
+RESIZE_STEPS=2:12,2:16,3:22
+```
+
+- 假设当前是 `1C1G`：每轮依次尝试 `3C/22G → 2C/16G → 2C/12G`（若直接有 `3C22G` 现货则一步到位）；如果中间档 `2C/12G` 先中，实例重启确认后自动抬升基线、记录阶段进度，继续在 `3C/22G → 2C/16G` 之间冲刺，直到 `3C/22G` 达成后写入 `./data/resized.json` 并退出。
+- **先跑一次只读预检**：`DRY_RUN=1 docker compose run --rm oracle-grabber`，会校验实例存在性、Flex 机型比例、防降配护栏并打印爬坡顺序，不会修改实例。
+- **注意事项**：
+  - 升配成功时 OCI 会自动停机→迁移→重启实例（通常 1~5 分钟），原公网 IP、引导盘和 OCID 均保留；没货时直接报错重试，不会中断现有实例。
+  - **不要手动先关机再抢升配**（关机可能释放当前 1C1G 占用的槽位）；脚本默认在实例 `STOPPED` 时只告警不操作（除非显式设 `ALLOW_RESIZE_WHEN_STOPPED=1`）。
+  - 抢升配只调整 OCPU 与内存，不改引导盘大小（引导盘扩容无容量紧缺问题，可在控制台直接扩）。
+
 ## 测试容器出口 IP
 
 镜像内置了 `curl` / `wget`：
@@ -133,6 +165,8 @@ docker exec -it oracle-grabber curl -s https://api.ipify.org
 **OCI 凭据**：`OCI_TENANCY`、`OCI_USER`、`OCI_FINGERPRINT`、`OCI_KEY_FILE`、`OCI_REGION`
 
 **实例**：`SUBNET_ID`、`IMAGE_ID`（可留空自动选）、`IMAGE_OS`、`IMAGE_OS_VERSION`、`AVAILABILITY_DOMAINS`、`SHAPE`、`OCPUS`（默认 2）、`MEMORY_GB`（默认 12）、`DISPLAY_NAME`、`BOOT_VOLUME_GB`（默认 100）、`BOOT_VOLUME_VPUS_PER_GB`（默认 120）、`SPEC_ROTATION`（规格轮换，可选）、`ASSIGN_PUBLIC_IP`、`SSH_PUBLIC_KEY_FILE`/`SSH_PUBLIC_KEY`
+
+**模式与升配**：`MODE`（`launch` / `resize`，默认 `launch`）、`INSTANCE_ID`（`resize` 必填）、`RESIZE_STEPS`（`resize` 阶梯爬坡，可选）、`ALLOW_RESIZE_WHEN_STOPPED`（默认 `0`）
 
 **运行**：`DRY_RUN`、`LIST_IMAGES`、`WAIT_RUNNING_TIMEOUT`、`FATAL_MAX_RETRIES`、`REQUEST_TIMEOUT`、`WATCHDOG_TIMEOUT`、`RESULT_FILE`、`LOG_LEVEL`、`EGRESS_IP_URL`、`EGRESS_IP_TIMEOUT`
 

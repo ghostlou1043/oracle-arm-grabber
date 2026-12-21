@@ -21,8 +21,8 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-# 再拷贝脚本
-COPY grabber.py ./
+# 再拷贝脚本模块
+COPY oci_common.py resizer.py grabber.py ./
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1

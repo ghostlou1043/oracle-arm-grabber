@@ -1,36 +1,26 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Oracle Cloud 抢机脚本
-=====================
+Oracle Cloud 抢机 / 抢升配脚本（统一入口）
+========================================
 
-用于解决创建 Always Free 实例时反复出现的 "Out of host capacity"（没货）错误：
-通过 OCI 官方 API 反复尝试创建实例，直到成功为止，成功后立即退出、不再重试。
+支持两种主模式（通过环境变量 MODE 切换）：
+  * MODE=launch（默认）：反复尝试创建 Always Free 实例，抢到即停；
+    - 多可用域（AD）轮询 + SPEC_ROTATION 多档规格错位轮换；
+    - IMAGE_ID 留空时自动选择最新 ARM 镜像，也支持 LIST_IMAGES=1 列出可选镜像。
+  * MODE=resize：对已抢到的 Flex 实例循环调用 update_instance 抢升配；
+    - 支持直达目标规格（OCPUS / MEMORY_GB）或 RESIZE_STEPS 阶梯爬坡（每轮从大到小轮换）；
+    - 内置防降配保护、状态机守护、重启确认与看门狗心跳。
 
-特性：
-  * 只用官方 oci SDK，不模拟浏览器、不碰控制台；
-  * 基础重试间隔在 RETRY_MIN_MINUTES ~ RETRY_MAX_MINUTES 之间均匀随机；
-  * 每次（每轮失败后）有 EXTRA_REST_PROBABILITY 的概率额外休息
-    EXTRA_REST_MIN_MINUTES ~ EXTRA_REST_MAX_MINUTES；
-  * 多可用域（AD）轮询，提高中签率；
-  * 支持 SPEC_ROTATION 多档规格（OCPU/内存/引导盘）逐次轮换；
-  * IMAGE_ID 留空时自动选择 IMAGE_OS + IMAGE_OS_VERSION 的最新 ARM 镜像；
-  * 区分「没货/限流/网络抖动」（继续重试）与「认证失败/配额用满/OCID 写错」（立即停止）；
-  * 网络异常时用同一 opc-retry-token 立即重发一次，避免重复创建实例；
-  * 抢到后等待实例 RUNNING 并抓取公网 IP，写入结果文件。
-
-所有参数均通过环境变量配置，完整清单见 .env.example。
+通用能力（短连接防僵死、后台看门狗、随机退避、错误分类、落盘）见 oci_common.py；
+抢升配核心逻辑见 resizer.py；所有配置项见 .env.example。
 """
 
-import json
 import logging
 import math
 import os
-import random
 import sys
-import threading
 import time
-import urllib.request
 import uuid
 from collections import namedtuple
 
@@ -42,34 +32,35 @@ from oci.core.models import (
     LaunchInstanceShapeConfigDetails,
 )
 
-LOG = logging.getLogger("oracle-grabber")
+from oci_common import (
+    FATAL,
+    LOG,
+    RETRY,
+    Watchdog,
+    build_compute_client,
+    classify_error,
+    client_timeout,
+    close_client,
+    compute_sleep_seconds,
+    env_bool,
+    env_float,
+    env_int,
+    fetch_public_ip,
+    get_egress_info,
+    retry_readonly,
+    sleep_with_heartbeat,
+    wait_for_running,
+    write_result,
+)
+from resizer import ResizeSpec, parse_resize_steps, run_resize
 
-# 尝试结果的分类
-RETRY = "retry"   # 暂时性错误，继续重试
-FATAL = "fatal"   # 配置/凭据/配额错误，立即停止
-
-# 一档实例规格：OCPU 数 / 内存（GB）/ 引导盘（GB）
+# 一档新机实例规格：OCPU 数 / 内存（GB）/ 引导盘（GB）
 Spec = namedtuple("Spec", "ocpus memory_gb boot_volume_gb")
 
 
 # ---------------------------------------------------------------------------
-# 配置读取（全部来自环境变量）
+# 规格解析与配置读取（全部来自环境变量）
 # ---------------------------------------------------------------------------
-def _int(name, default):
-    return int(os.environ.get(name, default))
-
-
-def _float(name, default):
-    return float(os.environ.get(name, default))
-
-
-def _bool(name, default=False):
-    v = os.environ.get(name)
-    if v is None:
-        return default
-    return str(v).strip().lower() in ("1", "true", "yes", "on")
-
-
 def parse_spec_rotation(raw):
     """解析 SPEC_ROTATION，格式为 OCPU:内存GB:引导盘GB，逗号分隔。
 
@@ -121,12 +112,16 @@ def format_spec(spec):
 
 class Config:
     def __init__(self):
+        # --- 运行模式 ---
+        # launch（默认）= 抢新机；resize = 已有 Flex 实例抢升配
+        self.mode = (os.environ.get("MODE", "launch") or "launch").strip().lower()
+
         # --- 重试节奏 ---
-        self.retry_min_minutes = _float("RETRY_MIN_MINUTES", 8)
-        self.retry_max_minutes = _float("RETRY_MAX_MINUTES", 13)
-        self.extra_rest_probability = _float("EXTRA_REST_PROBABILITY", 0.10)
-        self.extra_rest_min_minutes = _float("EXTRA_REST_MIN_MINUTES", 15)
-        self.extra_rest_max_minutes = _float("EXTRA_REST_MAX_MINUTES", 45)
+        self.retry_min_minutes = env_float("RETRY_MIN_MINUTES", 8)
+        self.retry_max_minutes = env_float("RETRY_MAX_MINUTES", 13)
+        self.extra_rest_probability = env_float("EXTRA_REST_PROBABILITY", 0.10)
+        self.extra_rest_min_minutes = env_float("EXTRA_REST_MIN_MINUTES", 15)
+        self.extra_rest_max_minutes = env_float("EXTRA_REST_MAX_MINUTES", 45)
 
         # --- OCI 凭据（私钥走文件挂载，其余走环境变量） ---
         self.tenancy = os.environ.get("OCI_TENANCY", "").strip()
@@ -135,7 +130,7 @@ class Config:
         self.key_file = os.environ.get("OCI_KEY_FILE", "").strip()
         self.region = os.environ.get("OCI_REGION", "").strip()
 
-        # --- 实例参数 ---
+        # --- 实例参数（launch 与 resize 共用 OCPUS / MEMORY_GB） ---
         self.compartment_id = os.environ.get("COMPARTMENT_ID", "").strip() or self.tenancy
         self.subnet_id = os.environ.get("SUBNET_ID", "").strip()
         self.image_id = os.environ.get("IMAGE_ID", "").strip()
@@ -152,39 +147,52 @@ class Config:
             self.availability_domains.insert(0, single_ad)
 
         self.shape = os.environ.get("SHAPE", "VM.Standard.A1.Flex").strip()
-        self.ocpus = _float("OCPUS", 2)
-        self.memory_gb = _float("MEMORY_GB", 12)
+        self.ocpus = env_float("OCPUS", 2)
+        self.memory_gb = env_float("MEMORY_GB", 12)
         self.display_name = os.environ.get("DISPLAY_NAME", "arm-free-1").strip()
-        self.boot_volume_gb = _int("BOOT_VOLUME_GB", 100)
-        self.boot_volume_vpus_per_gb = _int("BOOT_VOLUME_VPUS_PER_GB", 120)
-        # 规格轮换（可选）：OCPU:内存GB:引导盘GB，逗号分隔，每次尝试依次切换。
-        # 留空则固定使用上面的 OCPUS / MEMORY_GB / BOOT_VOLUME_GB 单档配置。
+        self.boot_volume_gb = env_int("BOOT_VOLUME_GB", 100)
+        self.boot_volume_vpus_per_gb = env_int("BOOT_VOLUME_VPUS_PER_GB", 120)
+        # 抢新机规格轮换（可选）：OCPU:内存GB:引导盘GB，逗号分隔
         self.spec_rotation_raw = os.environ.get("SPEC_ROTATION", "").strip()
         self.spec_rotation = []
-        self.assign_public_ip = _bool("ASSIGN_PUBLIC_IP", True)
+        self.assign_public_ip = env_bool("ASSIGN_PUBLIC_IP", True)
         self.ssh_public_key = os.environ.get("SSH_PUBLIC_KEY", "").strip()
         self.ssh_public_key_file = os.environ.get("SSH_PUBLIC_KEY_FILE", "").strip()
 
+        # --- 抢升配参数（仅 MODE=resize 使用） ---
+        self.instance_id = os.environ.get("INSTANCE_ID", "").strip()
+        self.resize_steps_raw = os.environ.get("RESIZE_STEPS", "").strip()
+        self.resize_steps = []
+        self.allow_resize_when_stopped = env_bool("ALLOW_RESIZE_WHEN_STOPPED", False)
+
         # --- 运行行为 ---
-        self.dry_run = _bool("DRY_RUN", False)
-        # LIST_IMAGES=1（或命令行 --list-images）：只列出可选镜像，不创建实例
-        self.list_images = _bool("LIST_IMAGES", False)
-        self.result_file = os.environ.get("RESULT_FILE", "/app/data/snatched.json").strip()
-        self.wait_running_timeout = _int("WAIT_RUNNING_TIMEOUT", 600)
+        self.dry_run = env_bool("DRY_RUN", False)
+        # LIST_IMAGES=1（或命令行 --list-images）：只列出可选镜像，不创建/修改实例
+        self.list_images = env_bool("LIST_IMAGES", False)
+        if "RESULT_FILE" in os.environ:
+            self.result_file = os.environ["RESULT_FILE"].strip()
+        else:
+            self.result_file = (
+                "/app/data/resized.json"
+                if self.mode == "resize"
+                else "/app/data/snatched.json"
+            )
+        self.wait_running_timeout = env_int("WAIT_RUNNING_TIMEOUT", 600)
         # 连续多少次「致命类」错误才真正放弃（0 = 遇致命错误立即停止）。
-        # 长时间运行时 OCI 偶尔会瞬时误报 401/403/404，默认容忍 5 次以免误杀。
-        self.fatal_max_retries = _int("FATAL_MAX_RETRIES", 5)
+        self.fatal_max_retries = env_int("FATAL_MAX_RETRIES", 5)
         self.log_level = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
         self.egress_ip_url = os.environ.get("EGRESS_IP_URL", "https://ipinfo.io/json").strip()
-        self.egress_ip_timeout = _int("EGRESS_IP_TIMEOUT", 5)
-        # 单次 OCI API 请求超时（秒），避免 NAT/代理下连接长期僵死
-        self.request_timeout = _int("REQUEST_TIMEOUT", 60)
-        # 后台看门狗超时（秒）：超过该时间主循环无任何进展则主动退出（退出码 1），
-        # 交由 Docker restart: on-failure 自动重启恢复；0 表示禁用看门狗
-        self.watchdog_timeout = _int("WATCHDOG_TIMEOUT", 180)
+        self.egress_ip_timeout = env_int("EGRESS_IP_TIMEOUT", 5)
+        self.request_timeout = env_int("REQUEST_TIMEOUT", 60)
+        self.watchdog_timeout = env_int("WATCHDOG_TIMEOUT", 180)
 
     def validate(self):
         """启动前校验，缺什么立即退出，避免进了循环才发现配置错。"""
+        if self.mode not in ("launch", "resize"):
+            raise SystemExit(
+                "MODE 必须为 launch 或 resize（当前: '{}'）".format(self.mode)
+            )
+
         required = [
             ("OCI_TENANCY", self.tenancy),
             ("OCI_USER", self.user),
@@ -192,35 +200,60 @@ class Config:
             ("OCI_KEY_FILE", self.key_file),
             ("OCI_REGION", self.region),
         ]
-        # LIST_IMAGES 模式只查询镜像，不需要子网和 SSH 公钥
         if not self.list_images:
-            required.append(("SUBNET_ID", self.subnet_id))
-        missing = []
-        for name, val in required:
-            if not val:
-                missing.append(name)
-        if not self.list_images and not self.ssh_public_key and not self.ssh_public_key_file:
+            if self.mode == "resize":
+                required.append(("INSTANCE_ID", self.instance_id))
+            else:
+                required.append(("SUBNET_ID", self.subnet_id))
+
+        missing = [name for name, val in required if not val]
+        if (
+            not self.list_images
+            and self.mode == "launch"
+            and not self.ssh_public_key
+            and not self.ssh_public_key_file
+        ):
             missing.append("SSH_PUBLIC_KEY 或 SSH_PUBLIC_KEY_FILE")
         if missing:
             raise SystemExit("缺少必填环境变量: " + ", ".join(missing))
         if not os.path.exists(self.key_file):
             raise SystemExit("OCI 私钥文件不存在: " + self.key_file)
-        if not (10 <= self.boot_volume_vpus_per_gb <= 120 and self.boot_volume_vpus_per_gb % 10 == 0):
-            raise SystemExit(
-                "BOOT_VOLUME_VPUS_PER_GB 必须为 10、20 或 30~120 之间 10 的倍数（当前: {}）".format(
-                    self.boot_volume_vpus_per_gb
-                )
-            )
-        # 规格轮换：未设置时退化为单档，保持原有行为
-        if self.spec_rotation_raw:
-            try:
-                self.spec_rotation = parse_spec_rotation(self.spec_rotation_raw)
-            except ValueError as e:
-                raise SystemExit(str(e))
-        else:
-            self.spec_rotation = [Spec(self.ocpus, self.memory_gb, self.boot_volume_gb)]
-        # 启动时先把当前规格对齐到第一档，banner / DRY_RUN 展示的就是实际第一档
-        self.ocpus, self.memory_gb, self.boot_volume_gb = self.spec_rotation[0]
+
+        if not self.list_images:
+            if self.mode == "resize":
+                if self.resize_steps_raw:
+                    try:
+                        self.resize_steps = parse_resize_steps(self.resize_steps_raw)
+                    except ValueError as e:
+                        raise SystemExit(str(e))
+                else:
+                    if not (math.isfinite(self.ocpus) and math.isfinite(self.memory_gb)):
+                        raise SystemExit("OCPUS / MEMORY_GB 数值无效")
+                    if self.ocpus <= 0 or self.memory_gb <= 0:
+                        raise SystemExit("OCPUS 与 MEMORY_GB 必须大于 0")
+                    self.resize_steps = [ResizeSpec(self.ocpus, self.memory_gb)]
+            else:
+                if not (
+                    10 <= self.boot_volume_vpus_per_gb <= 120
+                    and self.boot_volume_vpus_per_gb % 10 == 0
+                ):
+                    raise SystemExit(
+                        "BOOT_VOLUME_VPUS_PER_GB 必须为 10、20 或 30~120 之间 10 的倍数（当前: {}）".format(
+                            self.boot_volume_vpus_per_gb
+                        )
+                    )
+                if self.spec_rotation_raw:
+                    try:
+                        self.spec_rotation = parse_spec_rotation(self.spec_rotation_raw)
+                    except ValueError as e:
+                        raise SystemExit(str(e))
+                else:
+                    self.spec_rotation = [
+                        Spec(self.ocpus, self.memory_gb, self.boot_volume_gb)
+                    ]
+                # 启动时先把当前规格对齐到第一档，banner / DRY_RUN 展示的就是实际第一档
+                self.ocpus, self.memory_gb, self.boot_volume_gb = self.spec_rotation[0]
+
         if self.retry_min_minutes > self.retry_max_minutes:
             raise SystemExit("RETRY_MIN_MINUTES 不能大于 RETRY_MAX_MINUTES")
         if not 0.0 <= self.extra_rest_probability <= 1.0:
@@ -255,120 +288,14 @@ class Config:
 
 
 # ---------------------------------------------------------------------------
-# OCI 客户端与可用域发现
+# 可用域与镜像发现（MODE=launch / LIST_IMAGES 使用）
 # ---------------------------------------------------------------------------
-def _client_timeout(cfg):
-    return (min(30.0, float(cfg.request_timeout)), float(cfg.request_timeout))
-
-
-def build_compute_client(cfg):
-    return oci.core.ComputeClient(
-        cfg.oci_config(),
-        timeout=_client_timeout(cfg),
-        retry_strategy=oci.retry.NoneRetryStrategy(),
-    )
-
-
-def close_client(client):
-    """关闭底层 requests.Session，避免复用 NAT 半开连接或泄漏 socket。"""
-    try:
-        session = getattr(getattr(client, "base_client", None), "session", None)
-        if session is not None:
-            session.close()
-    except Exception:
-        pass
-
-
-class Watchdog:
-    """后台看门狗：主流程长时间无进展（如 DNS/TLS/socket 底层卡死）时，
-    主动以退出码 1 退出进程，交由 Docker restart: on-failure 自动重启恢复。"""
-
-    def __init__(self, timeout_seconds):
-        self.timeout = timeout_seconds
-        self._last_beat = time.monotonic()
-        self._stopped = threading.Event()
-        self._lock = threading.Lock()
-        self._thread = None
-
-    def beat(self):
-        with self._lock:
-            self._last_beat = time.monotonic()
-
-    def start(self):
-        if self.timeout <= 0:
-            return
-        self.beat()
-        self._thread = threading.Thread(target=self._run, name="watchdog", daemon=True)
-        self._thread.start()
-
-    def stop(self):
-        self._stopped.set()
-
-    def _run(self):
-        while not self._stopped.wait(15.0):
-            with self._lock:
-                idle = time.monotonic() - self._last_beat
-            if idle >= self.timeout:
-                LOG.error(
-                    "看门狗触发：主流程已连续 %.0f 秒无响应（阈值 %d 秒，疑似底层网络连接僵死），"
-                    "主动退出以交由容器自动重启",
-                    idle,
-                    self.timeout,
-                )
-                try:
-                    sys.stdout.flush()
-                    sys.stderr.flush()
-                except Exception:
-                    pass
-                os._exit(1)
-
-
-def _is_retryable_readonly_error(e):
-    """只读查询是否值得重试：4xx（除 429）多为配置/权限错误，立即失败；
-    其余网络超时、连接异常、429、5xx 均可短退避重试。"""
-    if isinstance(e, oci.exceptions.ServiceError):
-        status = getattr(e, "status", None)
-        return status == 429 or (status is not None and status >= 500)
-    return True
-
-
-def _retry_readonly(action, fn, watchdog=None, max_attempts=4):
-    """对幂等只读 API（发现 AD / 查询镜像 / 校验镜像）做短退避重试，
-    避免启动时一次瞬时建连超时就导致整个容器退出重启。"""
-    delays = (3, 6, 12, 24)
-    for attempt in range(1, max_attempts + 1):
-        if watchdog:
-            watchdog.beat()
-        try:
-            res = fn()
-            if watchdog:
-                watchdog.beat()
-            return res
-        except Exception as e:
-            if not _is_retryable_readonly_error(e) or attempt >= max_attempts:
-                raise
-            delay = delays[min(attempt - 1, len(delays) - 1)]
-            LOG.warning(
-                "%s临时失败（第 %d/%d 次，%d 秒后换新连接重试）: %s",
-                action, attempt, max_attempts, delay, e,
-            )
-            remaining = float(delay)
-            while remaining > 0:
-                if watchdog:
-                    watchdog.beat()
-                chunk = min(5.0, remaining)
-                time.sleep(chunk)
-                remaining -= chunk
-            if watchdog:
-                watchdog.beat()
-
-
 def discover_ad_names(cfg, watchdog=None):
     """未指定 AD 时，自动列出当前 region 的所有可用域。"""
     def _fetch():
         identity = oci.identity.IdentityClient(
             cfg.oci_config(),
-            timeout=_client_timeout(cfg),
+            timeout=client_timeout(cfg),
             retry_strategy=oci.retry.NoneRetryStrategy(),
         )
         try:
@@ -377,7 +304,7 @@ def discover_ad_names(cfg, watchdog=None):
         finally:
             close_client(identity)
 
-    return _retry_readonly("发现可用域", _fetch, watchdog=watchdog)
+    return retry_readonly("发现可用域", _fetch, watchdog=watchdog)
 
 
 def _list_images_all(cfg, watchdog=None, **kwargs):
@@ -397,7 +324,7 @@ def _list_images_all(cfg, watchdog=None, **kwargs):
             finally:
                 close_client(client)
 
-        resp = _retry_readonly("查询镜像列表", _fetch_page, watchdog=watchdog)
+        resp = retry_readonly("查询镜像列表", _fetch_page, watchdog=watchdog)
         for img in (resp.data or []):
             state = getattr(img, "lifecycle_state", None)
             if state is None or state == "AVAILABLE":
@@ -422,7 +349,6 @@ def _match_version(images, version_text):
     tokens = version_text.lower().split()
     if not tokens:
         return images
-    # 优先仅匹配 operating_system_version，避免短版本号（如 "9"）误命中发布日期
     by_ver = [
         img for img in images
         if all(t in (getattr(img, "operating_system_version", None) or "").lower() for t in tokens)
@@ -502,7 +428,7 @@ def validate_image_id(cfg, watchdog=None):
         finally:
             close_client(client)
 
-    img = _retry_readonly("校验镜像 IMAGE_ID", _fetch, watchdog=watchdog)
+    img = retry_readonly("校验镜像 IMAGE_ID", _fetch, watchdog=watchdog)
     state = getattr(img, "lifecycle_state", None)
     if state and state != "AVAILABLE":
         raise RuntimeError(
@@ -527,8 +453,7 @@ def validate_image_id(cfg, watchdog=None):
 
 
 def discover_image_id(cfg, watchdog=None):
-    """IMAGE_ID 留空时，自动选择 IMAGE_OS + IMAGE_OS_VERSION 的最新可用镜像。
-    返回 (image_id, display_name)。"""
+    """IMAGE_ID 留空时，自动选择 IMAGE_OS + IMAGE_OS_VERSION 的最新可用镜像。"""
     if not cfg.image_os:
         raise RuntimeError(
             "IMAGE_ID 与 IMAGE_OS 不能同时留空：请填写 IMAGE_ID，"
@@ -629,7 +554,7 @@ def list_available_images(cfg, watchdog=None):
 
 
 # ---------------------------------------------------------------------------
-# 创建实例 & 错误分类
+# 创建实例（MODE=launch）
 # ---------------------------------------------------------------------------
 def launch(cfg, compute, ad, token):
     kwargs = {}
@@ -659,50 +584,8 @@ def launch(cfg, compute, ad, token):
     return compute.launch_instance(details, opc_retry_token=token)
 
 
-def classify_error(e):
-    """返回 (RETRY|FATAL, 说明)。"""
-    if isinstance(e, oci.exceptions.ServiceError):
-        status = getattr(e, "status", None)
-        code = getattr(e, "code", None)
-        msg = (getattr(e, "message", None) or "").lower()
-
-        # 没货：可能是 500 InternalError，也可能单独报 capacity
-        if "capacity" in msg:
-            return RETRY, (
-                "Out of host capacity（暂无货，继续等）—— OCI 原始返回 "
-                "code={} status={} message={}".format(
-                    code, status, getattr(e, "message", None) or ""
-                )
-            )
-        if status == 429:
-            return RETRY, "HTTP 429 TooManyRequests（限流，稍后重试）"
-        if status is not None and status >= 500:
-            return RETRY, "服务端错误 {}: {}".format(code, e.message)
-
-        # 其余 4xx 是请求本身有问题，重试一万次也没用
-        if code == "LimitExceeded":
-            return FATAL, (
-                "配额已用满（LimitExceeded）：请降低 OCPUS/MEMORY_GB，"
-                "或删除已有的 A1 实例后再试"
-            )
-        if code == "NotAuthenticated":
-            return FATAL, (
-                "认证失败（NotAuthenticated）：检查 OCI 私钥、指纹、"
-                "用户 OCID、region 是否匹配"
-            )
-        if code == "NotAuthorizedOrNotFound":
-            return FATAL, (
-                "资源不存在或无权访问（NotAuthorizedOrNotFound）："
-                "检查 COMPARTMENT_ID/SUBNET_ID/IMAGE_ID 是否属于同一 region"
-            )
-        return FATAL, "请求错误 {}（HTTP {}）: {}".format(code, status, e.message)
-
-    # 非 ServiceError：连接超时、网络抖动等，重试
-    return RETRY, "异常（{}）: {}".format(type(e).__name__, e)
-
-
 def attempt_launch(cfg, ad, watchdog=None):
-    """单次尝试（每次新建干净的 HTTP 连接，避免复用 NAT 半开连接）。
+    """单次创建尝试（每次新建干净的 HTTP 连接，避免复用 NAT 半开连接）。
     返回 ("success", response) / ("retry", 说明) / ("fatal", 说明)。"""
     token = str(uuid.uuid4())
 
@@ -721,8 +604,6 @@ def attempt_launch(cfg, ad, watchdog=None):
     except oci.exceptions.ServiceError as e:
         return classify_error(e)
     except Exception as e:
-        # 网络类异常：换一条新连接、用同一个 retry-token 立即重发一次，
-        # 若上次其实已成功，OCI 会返回同一实例而不是再建一台
         LOG.warning("网络异常（%s），换新连接并用同一 token 立即重发一次", e)
         try:
             resp = _call()
@@ -733,109 +614,6 @@ def attempt_launch(cfg, ad, watchdog=None):
             return RETRY, "重发后仍异常（{}）: {}".format(type(e2).__name__, e2)
 
 
-# ---------------------------------------------------------------------------
-# 等待实例 RUNNING 并抓取公网 IP
-# ---------------------------------------------------------------------------
-def fetch_public_ip(cfg, compute, instance_id):
-    vn = None
-    try:
-        vn = oci.core.VirtualNetworkClient(
-            cfg.oci_config(),
-            timeout=_client_timeout(cfg),
-        )
-        attachments = compute.list_vnic_attachments(
-            cfg.compartment_id, instance_id=instance_id
-        ).data
-        for att in attachments:
-            vnic = vn.get_vnic(att.vnic_id).data
-            if getattr(vnic, "public_ip", None):
-                return vnic.public_ip
-    except Exception as e:  # 拿不到 IP 不算失败，实例已经建好了
-        LOG.warning("获取公网 IP 失败（不影响实例创建）: %s", e)
-    finally:
-        if vn is not None:
-            close_client(vn)
-    return None
-
-
-def wait_for_running(cfg, compute, instance_id):
-    try:
-        get_resp = compute.get_instance(instance_id)
-        oci.wait_until(
-            compute,
-            get_resp,
-            "lifecycle_state",
-            "RUNNING",
-            max_interval_seconds=15,
-            max_wait_seconds=cfg.wait_running_timeout,
-        )
-        return compute.get_instance(instance_id).data
-    except oci.exceptions.MaximumWaitTimeExceeded:
-        LOG.warning("等待实例 RUNNING 超时，实例已创建，请稍后在控制台查看")
-        return None
-    except Exception as e:
-        LOG.warning("等待实例 RUNNING 出错（实例已创建）: %s", e)
-        return None
-
-
-# ---------------------------------------------------------------------------
-# 重试节奏 & 结果落盘
-# ---------------------------------------------------------------------------
-def compute_sleep_seconds(cfg):
-    base = random.uniform(cfg.retry_min_minutes, cfg.retry_max_minutes) * 60
-    extra = 0.0
-    if random.random() < cfg.extra_rest_probability:
-        extra = random.uniform(
-            cfg.extra_rest_min_minutes, cfg.extra_rest_max_minutes
-        ) * 60
-    return base, extra, base + extra
-
-
-def sleep_with_heartbeat(cfg, total_seconds, base, extra, watchdog=None):
-    LOG.info(
-        "休息 %.1f 分钟（基础 %.1f + 额外 %.1f）后重试",
-        total_seconds / 60,
-        base / 60,
-        extra / 60,
-    )
-    remaining = total_seconds
-    elapsed = 0
-    next_heartbeat = 5 * 60
-    while remaining > 0:
-        if watchdog:
-            watchdog.beat()
-        chunk = min(60.0, remaining)
-        time.sleep(chunk)
-        elapsed += chunk
-        remaining -= chunk
-        if watchdog:
-            watchdog.beat()
-        if elapsed >= next_heartbeat and remaining > 0:
-            LOG.info(
-                "等待中：已过 %d 分钟，还剩约 %.1f 分钟",
-                int(elapsed // 60),
-                remaining / 60,
-            )
-            next_heartbeat += 5 * 60
-
-
-def write_result(cfg, data):
-    if not cfg.result_file:
-        return
-    try:
-        directory = os.path.dirname(cfg.result_file)
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        with open(cfg.result_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        LOG.info("结果已写入 %s", cfg.result_file)
-    except OSError as e:
-        LOG.warning("写入结果文件失败: %s", e)
-
-
-# ---------------------------------------------------------------------------
-# 主流程
-# ---------------------------------------------------------------------------
 def summarize_ssh_key(cfg):
     """只显示密钥类型与注释，不打印密钥本体。"""
     key = cfg.ssh_key().strip()
@@ -847,27 +625,6 @@ def summarize_ssh_key(cfg):
     if comment:
         return "已设置：{} …{}".format(ktype, comment)
     return "已设置：{}".format(ktype)
-
-
-def get_egress_info(cfg):
-    """尽力查询容器出口 IP 及其地理位置（失败不影响抢机）。"""
-    url = cfg.egress_ip_url
-    if not url:
-        return "未启用（EGRESS_IP_URL 为空）"
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "curl/8"})
-        with urllib.request.urlopen(req, timeout=cfg.egress_ip_timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except Exception as e:
-        return "获取失败（{}）".format(type(e).__name__)
-
-    ip = data.get("ip")
-    if not isinstance(ip, str) or not ip:
-        return "获取失败（响应缺少 ip 字段）"
-    loc = ", ".join(
-        [p for p in (data.get("city"), data.get("region"), data.get("country")) if p]
-    )
-    return "{}（{}）".format(ip, loc) if loc else ip
 
 
 def print_banner(cfg, egress):
@@ -912,44 +669,7 @@ def print_banner(cfg, egress):
     LOG.info("=" * 60)
 
 
-def main():
-    cfg = Config()
-    # 也支持命令行触发：python grabber.py --list-images
-    if "--list-images" in sys.argv:
-        cfg.list_images = True
-
-    logging.basicConfig(
-        level=getattr(logging, cfg.log_level, logging.INFO),
-        format="%(asctime)s [%(levelname)s] %(message)s",
-        stream=sys.stdout,
-    )
-
-    try:
-        cfg.validate()
-    except SystemExit as e:
-        print("[致命] " + str(e), file=sys.stderr)
-        return 2
-
-    watchdog = Watchdog(cfg.watchdog_timeout)
-    watchdog.start()
-    try:
-        return _run(cfg, watchdog)
-    finally:
-        watchdog.stop()
-
-
-def _run(cfg, watchdog):
-    # LIST_IMAGES 模式：只列出可选镜像，然后退出（不需要可用域/子网/SSH 公钥）
-    if cfg.list_images:
-        if cfg.dry_run:
-            LOG.info("LIST_IMAGES 模式优先：本次只列出镜像，忽略 DRY_RUN")
-        try:
-            list_available_images(cfg, watchdog=watchdog)
-        except Exception as e:
-            LOG.error("列出镜像失败：%s", e)
-            return 2
-        return 0
-
+def _run_launch(cfg, watchdog):
     # 解析可用域
     ads = cfg.availability_domains
     if not ads:
@@ -964,7 +684,7 @@ def _run(cfg, watchdog):
         return 2
     LOG.info("可用域（availability domains）: %s", ads)
 
-    # 解析或校验镜像（未设置 IMAGE_ID 时自动选择最新镜像；已设置则预校验有效性）
+    # 解析或校验镜像
     if not cfg.image_id:
         watchdog.beat()
         try:
@@ -1016,8 +736,6 @@ def _run(cfg, watchdog):
                 resp = payload
                 fatal_streak = 0
             elif kind == FATAL:
-                # 致命类错误大多是配置问题，但 OCI 偶尔也会瞬时误报
-                # 401/403/404，所以先按 FATAL_MAX_RETRIES 容忍，连续超限才停止
                 fatal_streak += 1
                 if cfg.fatal_max_retries and fatal_streak <= cfg.fatal_max_retries:
                     LOG.warning(
@@ -1086,6 +804,48 @@ def _run(cfg, watchdog):
     except KeyboardInterrupt:
         LOG.warning("收到中断信号，退出")
         return 130
+
+
+# ---------------------------------------------------------------------------
+# 统一入口
+# ---------------------------------------------------------------------------
+def main():
+    cfg = Config()
+    # 也支持命令行触发：python grabber.py --list-images
+    if "--list-images" in sys.argv:
+        cfg.list_images = True
+
+    logging.basicConfig(
+        level=getattr(logging, cfg.log_level, logging.INFO),
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        stream=sys.stdout,
+    )
+
+    try:
+        cfg.validate()
+    except SystemExit as e:
+        print("[致命] " + str(e), file=sys.stderr)
+        return 2
+
+    watchdog = Watchdog(cfg.watchdog_timeout)
+    watchdog.start()
+    try:
+        if cfg.list_images:
+            if cfg.dry_run:
+                LOG.info("LIST_IMAGES 模式优先：本次只列出镜像，忽略 DRY_RUN")
+            try:
+                list_available_images(cfg, watchdog=watchdog)
+            except Exception as e:
+                LOG.error("列出镜像失败：%s", e)
+                return 2
+            return 0
+
+        if cfg.mode == "resize":
+            return run_resize(cfg, watchdog)
+
+        return _run_launch(cfg, watchdog)
+    finally:
+        watchdog.stop()
 
 
 if __name__ == "__main__":
