@@ -13,6 +13,7 @@ Oracle Cloud 抢机脚本
   * 每次（每轮失败后）有 EXTRA_REST_PROBABILITY 的概率额外休息
     EXTRA_REST_MIN_MINUTES ~ EXTRA_REST_MAX_MINUTES；
   * 多可用域（AD）轮询，提高中签率；
+  * 支持 SPEC_ROTATION 多档规格（OCPU/内存/引导盘）逐次轮换；
   * IMAGE_ID 留空时自动选择 IMAGE_OS + IMAGE_OS_VERSION 的最新 ARM 镜像；
   * 区分「没货/限流/网络抖动」（继续重试）与「认证失败/配额用满/OCID 写错」（立即停止）；
   * 网络异常时用同一 opc-retry-token 立即重发一次，避免重复创建实例；
@@ -23,6 +24,7 @@ Oracle Cloud 抢机脚本
 
 import json
 import logging
+import math
 import os
 import random
 import sys
@@ -30,6 +32,7 @@ import threading
 import time
 import urllib.request
 import uuid
+from collections import namedtuple
 
 import oci
 from oci.core.models import (
@@ -44,6 +47,9 @@ LOG = logging.getLogger("oracle-grabber")
 # 尝试结果的分类
 RETRY = "retry"   # 暂时性错误，继续重试
 FATAL = "fatal"   # 配置/凭据/配额错误，立即停止
+
+# 一档实例规格：OCPU 数 / 内存（GB）/ 引导盘（GB）
+Spec = namedtuple("Spec", "ocpus memory_gb boot_volume_gb")
 
 
 # ---------------------------------------------------------------------------
@@ -62,6 +68,55 @@ def _bool(name, default=False):
     if v is None:
         return default
     return str(v).strip().lower() in ("1", "true", "yes", "on")
+
+
+def parse_spec_rotation(raw):
+    """解析 SPEC_ROTATION，格式为 OCPU:内存GB:引导盘GB，逗号分隔。
+
+    例：1:6:50,2:12:50,4:24:100
+    """
+    specs = []
+    for chunk in raw.split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        parts = [p.strip() for p in chunk.split(":")]
+        if len(parts) != 3:
+            raise ValueError(
+                "SPEC_ROTATION 条目 '{}' 格式错误，"
+                "应为 OCPU:内存GB:引导盘GB（例如 1:6:50）".format(chunk)
+            )
+        try:
+            ocpus = float(parts[0])
+            memory_gb = float(parts[1])
+            boot_volume_gb = int(parts[2])
+        except ValueError:
+            raise ValueError(
+                "SPEC_ROTATION 条目 '{}' 含非数字内容，"
+                "应为 OCPU:内存GB:引导盘GB（例如 1:6:50）".format(chunk)
+            )
+        if not (math.isfinite(ocpus) and math.isfinite(memory_gb)):
+            raise ValueError("SPEC_ROTATION 条目 '{}' 的数值无效".format(chunk))
+        if ocpus <= 0 or memory_gb <= 0 or boot_volume_gb <= 0:
+            raise ValueError(
+                "SPEC_ROTATION 条目 '{}' 的数值必须大于 0".format(chunk)
+            )
+        specs.append(Spec(ocpus, memory_gb, boot_volume_gb))
+    if not specs:
+        raise ValueError(
+            "SPEC_ROTATION 已设置但没有有效条目，"
+            "例如：SPEC_ROTATION=1:6:50,2:12:50,4:24:100"
+        )
+    return specs
+
+
+def format_spec(spec):
+    """把一档规格格式化成便于阅读的 1C/6G/50G 形式。"""
+    return "{}C/{}G/{}G".format(
+        "%g" % spec.ocpus,
+        "%g" % spec.memory_gb,
+        "%g" % spec.boot_volume_gb,
+    )
 
 
 class Config:
@@ -102,6 +157,10 @@ class Config:
         self.display_name = os.environ.get("DISPLAY_NAME", "arm-free-1").strip()
         self.boot_volume_gb = _int("BOOT_VOLUME_GB", 100)
         self.boot_volume_vpus_per_gb = _int("BOOT_VOLUME_VPUS_PER_GB", 120)
+        # 规格轮换（可选）：OCPU:内存GB:引导盘GB，逗号分隔，每次尝试依次切换。
+        # 留空则固定使用上面的 OCPUS / MEMORY_GB / BOOT_VOLUME_GB 单档配置。
+        self.spec_rotation_raw = os.environ.get("SPEC_ROTATION", "").strip()
+        self.spec_rotation = []
         self.assign_public_ip = _bool("ASSIGN_PUBLIC_IP", True)
         self.ssh_public_key = os.environ.get("SSH_PUBLIC_KEY", "").strip()
         self.ssh_public_key_file = os.environ.get("SSH_PUBLIC_KEY_FILE", "").strip()
@@ -152,6 +211,16 @@ class Config:
                     self.boot_volume_vpus_per_gb
                 )
             )
+        # 规格轮换：未设置时退化为单档，保持原有行为
+        if self.spec_rotation_raw:
+            try:
+                self.spec_rotation = parse_spec_rotation(self.spec_rotation_raw)
+            except ValueError as e:
+                raise SystemExit(str(e))
+        else:
+            self.spec_rotation = [Spec(self.ocpus, self.memory_gb, self.boot_volume_gb)]
+        # 启动时先把当前规格对齐到第一档，banner / DRY_RUN 展示的就是实际第一档
+        self.ocpus, self.memory_gb, self.boot_volume_gb = self.spec_rotation[0]
         if self.retry_min_minutes > self.retry_max_minutes:
             raise SystemExit("RETRY_MIN_MINUTES 不能大于 RETRY_MAX_MINUTES")
         if not 0.0 <= self.extra_rest_probability <= 1.0:
@@ -806,18 +875,26 @@ def print_banner(cfg, egress):
     LOG.info("Oracle Cloud 抢机脚本启动（Oracle ARM grabber）")
     LOG.info("区域（region）: %s", cfg.region)
     LOG.info("区间（compartment）: %s", cfg.compartment_id)
-    LOG.info("机型（shape）: %s（%s OCPU / %s GB）", cfg.shape, cfg.ocpus, cfg.memory_gb)
+    if len(cfg.spec_rotation) > 1:
+        LOG.info("机型（shape）: %s", cfg.shape)
+        LOG.info(
+            "规格轮换（spec rotation，每次尝试依次切换）: %s",
+            " → ".join(format_spec(s) for s in cfg.spec_rotation),
+        )
+        LOG.info("引导盘性能档位（boot volume）: %s VPU/GB", cfg.boot_volume_vpus_per_gb)
+    else:
+        LOG.info("机型（shape）: %s（%s OCPU / %s GB）", cfg.shape, cfg.ocpus, cfg.memory_gb)
+        LOG.info(
+            "引导盘（boot volume）: %s GB / %s VPU/GB",
+            cfg.boot_volume_gb,
+            cfg.boot_volume_vpus_per_gb,
+        )
     if cfg.image_name:
         LOG.info("镜像（image）: %s（%s）", cfg.image_name, cfg.image_id)
     else:
         LOG.info("镜像（image）: %s", cfg.image_id)
     LOG.info("子网（subnet）: %s", cfg.subnet_id)
     LOG.info("实例名（display_name）: %s", cfg.display_name)
-    LOG.info(
-        "引导盘（boot volume）: %s GB / %s VPU/GB",
-        cfg.boot_volume_gb,
-        cfg.boot_volume_vpus_per_gb,
-    )
     LOG.info("分配公网 IPv4（public IPv4）: %s", "是" if cfg.assign_public_ip else "否")
     LOG.info("SSH 密钥（SSH key）: %s", summarize_ssh_key(cfg))
     LOG.info("容器出口 IP（egress IP）: %s", egress)
@@ -912,15 +989,26 @@ def _run(cfg, watchdog):
         return 0
 
     attempt = 0
-    ad_index = 0
     fatal_streak = 0
     try:
         while True:
             watchdog.beat()
-            ad = ads[ad_index % len(ads)]
-            ad_index += 1
             attempt += 1
-            LOG.info("第 %d 次尝试（可用域 %s）...", attempt, ad)
+            idx = attempt - 1
+            spec_count = len(cfg.spec_rotation)
+            # 规格轮换：每次尝试依次切到下一档（第 1 次对应列表第 1 档）；
+            # 多 AD 时每轮规格轮完后 AD 起点顺移 1 位，保证任意 (AD 数, 规格数)
+            # 每 len(ads) * len(spec_rotation) 次严格覆盖全部 (AD, 规格) 组合。
+            spec = cfg.spec_rotation[idx % spec_count]
+            ad = ads[(idx % spec_count + idx // spec_count) % len(ads)]
+            cfg.ocpus, cfg.memory_gb, cfg.boot_volume_gb = spec
+            if spec_count > 1:
+                LOG.info(
+                    "第 %d 次尝试（规格 %s，可用域 %s）...",
+                    attempt, format_spec(spec), ad,
+                )
+            else:
+                LOG.info("第 %d 次尝试（可用域 %s）...", attempt, ad)
 
             kind, payload = attempt_launch(cfg, ad, watchdog=watchdog)
             watchdog.beat()
@@ -951,7 +1039,10 @@ def _run(cfg, watchdog):
             # ---- 抢机成功：立刻关闭看门狗，避免收尾等待 RUNNING 期间被误杀 ----
             watchdog.stop()
             instance_id = resp.data.id
-            LOG.info("抢机成功！实例 OCID: %s", instance_id)
+            LOG.info(
+                "抢机成功！实例 OCID: %s（规格 %s，可用域 %s）",
+                instance_id, format_spec(spec), ad,
+            )
 
             post_client = build_compute_client(cfg)
             try:
@@ -979,6 +1070,10 @@ def _run(cfg, watchdog):
 
             LOG.info("=" * 60)
             LOG.info("完成：实例已创建")
+            LOG.info(
+                "中签规格: %s（%s，引导盘 %s VPU/GB，可用域 %s）",
+                format_spec(spec), cfg.shape, cfg.boot_volume_vpus_per_gb, ad,
+            )
             if public_ip:
                 LOG.info("公网 IP: %s", public_ip)
             else:

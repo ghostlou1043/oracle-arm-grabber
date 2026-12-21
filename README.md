@@ -5,6 +5,7 @@
 - 只用官方 `oci` SDK，不模拟浏览器、不碰控制台、不绕过任何限额。
 - 基础重试间隔在 **8 ~ 13 分钟** 之间均匀随机；每次失败后有 **10%** 概率额外休息 **15 ~ 45 分钟**（节奏可全部通过环境变量改）。
 - 多可用域（AD）轮询，提高中签率。
+- **多档规格轮换**（`SPEC_ROTATION`）：每次尝试依次切换「OCPU / 内存 / 引导盘」组合（如 1C6G/50G → 2C12G/50G → 4C24G/100G），某一档没货也不耽误试下一档。
 - **一键列出可选镜像**（`LIST_IMAGES=1` 或 `--list-images`）：不用去控制台翻，直接从输出里挑 OCID 填进 `IMAGE_ID`。
 - 区分错误：没货/限流/网络抖动 → 继续重试；认证失败/配额用满/OCID 写错 → 立即停止并说明原因。
 - 抢到后自动等实例 RUNNING、抓公网 IP、写入结果文件，然后退出。
@@ -94,6 +95,19 @@ docker compose logs -f oracle-grabber
 
 抢到后脚本退出，结果保存在 `./data/snatched.json`（含公网 IP、实例 OCID）。
 
+### 多档规格轮换（可选）
+
+想让脚本在几档「OCPU / 内存 / 引导盘」组合之间逐次轮换，在 `.env` 里设置 `SPEC_ROTATION`（格式 `OCPU:内存GB:引导盘GB`，逗号分隔）：
+
+```env
+SPEC_ROTATION=1:6:50,2:12:50,4:24:100
+```
+
+- 第 1 次尝试用 `1C6G/50G`，第 2 次 `2C12G/50G`，第 3 次 `4C24G/100G`，第 4 次回到第一档；多可用域（AD）下每轮规格轮完后 AD 起点顺移一位，保证所有「AD × 规格」组合都能覆盖到。
+- 留空则保持原行为：固定使用 `OCPUS` / `MEMORY_GB` / `BOOT_VOLUME_GB` 单档配置。
+- 成功时 `snatched.json` 记录的 `ocpus` / `memory_gb` / `boot_volume_gb` 是实际中签的那一档。
+- 注意：`4C24G` 需要账号 A1 配额足够（见常见问题里的 `LimitExceeded`）；引导盘总和也受 200 GB 免费块存储额度约束。
+
 ## 测试容器出口 IP
 
 镜像内置了 `curl` / `wget`：
@@ -118,7 +132,7 @@ docker exec -it oracle-grabber curl -s https://api.ipify.org
 
 **OCI 凭据**：`OCI_TENANCY`、`OCI_USER`、`OCI_FINGERPRINT`、`OCI_KEY_FILE`、`OCI_REGION`
 
-**实例**：`SUBNET_ID`、`IMAGE_ID`（可留空自动选）、`IMAGE_OS`、`IMAGE_OS_VERSION`、`AVAILABILITY_DOMAINS`、`SHAPE`、`OCPUS`（默认 2）、`MEMORY_GB`（默认 12）、`DISPLAY_NAME`、`BOOT_VOLUME_GB`（默认 100）、`BOOT_VOLUME_VPUS_PER_GB`（默认 120）、`ASSIGN_PUBLIC_IP`、`SSH_PUBLIC_KEY_FILE`/`SSH_PUBLIC_KEY`
+**实例**：`SUBNET_ID`、`IMAGE_ID`（可留空自动选）、`IMAGE_OS`、`IMAGE_OS_VERSION`、`AVAILABILITY_DOMAINS`、`SHAPE`、`OCPUS`（默认 2）、`MEMORY_GB`（默认 12）、`DISPLAY_NAME`、`BOOT_VOLUME_GB`（默认 100）、`BOOT_VOLUME_VPUS_PER_GB`（默认 120）、`SPEC_ROTATION`（规格轮换，可选）、`ASSIGN_PUBLIC_IP`、`SSH_PUBLIC_KEY_FILE`/`SSH_PUBLIC_KEY`
 
 **运行**：`DRY_RUN`、`LIST_IMAGES`、`WAIT_RUNNING_TIMEOUT`、`FATAL_MAX_RETRIES`、`REQUEST_TIMEOUT`、`WATCHDOG_TIMEOUT`、`RESULT_FILE`、`LOG_LEVEL`、`EGRESS_IP_URL`、`EGRESS_IP_TIMEOUT`
 
