@@ -144,9 +144,28 @@ def validate_flex_spec_ratio(shape, specs):
                 )
 
 
-def candidate_steps(all_steps, current):
-    """从已按从大到小排序的档位中，筛出严格高于 current 且不降配任何维度的档位。"""
-    return [s for s in all_steps if spec_gt(s, current)]
+def candidate_steps(all_steps, current, shape=None):
+    """基于当前规格生成本轮候选阶梯（每轮从大到小轮换，严格不降配）：
+    若某档的 OCPU 或内存低于 current，会自动按 current 向上保底（clamp），
+    例如当前 3C/3G、配置 1:6,2:12,3:22 时，会自动生成 3C/22G → 3C/12G → 3C/6G。
+    """
+    result = []
+    seen = set()
+    for s in all_steps:
+        eff = ResizeSpec(max(s.ocpus, current.ocpus), max(s.memory_gb, current.memory_gb))
+        if not spec_gt(eff, current):
+            continue
+        if shape:
+            try:
+                validate_flex_spec_ratio(shape, [eff])
+            except ValueError:
+                continue
+        key = (round(eff.ocpus, 6), round(eff.memory_gb, 6))
+        if key not in seen:
+            seen.add(key)
+            result.append(eff)
+    result.sort(key=lambda s: (s.ocpus, s.memory_gb), reverse=True)
+    return result
 
 
 def _extract_spec(inst):
@@ -337,13 +356,25 @@ def print_resize_banner(cfg, inst, cur_spec, steps, egress):
         getattr(inst, "shape", "未知"),
         getattr(inst, "lifecycle_state", "未知"),
     )
+    shape = getattr(inst, "shape", "") or ""
     LOG.info("当前规格（current）: %s", format_resize_spec(cur_spec))
     if len(steps) > 1:
+        effective = candidate_steps(steps, cur_spec, shape=shape)
         LOG.info("最终目标（target）: %s", format_resize_spec(final_target))
-        LOG.info(
-            "阶梯爬坡顺序（每轮从大到小轮换）: %s",
-            " → ".join(format_resize_spec(s) for s in candidate_steps(steps, cur_spec)),
-        )
+        if effective != steps:
+            LOG.info(
+                "原始阶梯（RESIZE_STEPS）: %s",
+                ", ".join(format_resize_spec(s) for s in steps),
+            )
+            LOG.info(
+                "实际生效阶梯（低维度已按当前规格向上保底不降配，从大到小轮换）: %s",
+                " → ".join(format_resize_spec(s) for s in effective),
+            )
+        else:
+            LOG.info(
+                "阶梯爬坡顺序（每轮从大到小轮换）: %s",
+                " → ".join(format_resize_spec(s) for s in effective),
+            )
     else:
         LOG.info("目标规格（target，直达模式）: %s", format_resize_spec(final_target))
     LOG.info(
@@ -541,8 +572,8 @@ def run_resize(cfg, watchdog):
                 sleep_with_heartbeat(cfg, total, base, extra, watchdog=watchdog)
                 continue
 
-            # 筛选严格高于当前基线的候选档位（按从大到小排序）
-            candidates = candidate_steps(steps, cur_spec)
+            # 按当前基线向上保底生成候选档位（从大到小排序，严格不降配）
+            candidates = candidate_steps(steps, cur_spec, shape=shape)
             if not candidates:
                 return _finish_resize(
                     cfg, live_inst, initial_spec, cur_spec, final_target, history, watchdog
